@@ -1,7 +1,7 @@
 //! Background polling. Each source is fetched on its own thread so a slow vendor never delays
 //! the others; results land in shared state and wake the UI.
 
-use crate::model::{Account, Reading};
+use crate::model::{Account, Provider, Reading};
 use crate::providers::Source;
 use chrono::Utc;
 use std::collections::HashMap;
@@ -105,12 +105,18 @@ fn run(
             // showing the old numbers until the minimum interval runs out.
             let reset_passed = || {
                 let now = Utc::now();
+                // A failed try leaves the reading old; it still counts, or a source that cannot
+                // be read would be tried on every tick.
+                let tried = last_run
+                    .get(&src.key)
+                    .and_then(|at| chrono::Duration::from_std(at.elapsed()).ok())
+                    .map(|ago| now - ago);
                 shared
                     .lock()
                     .unwrap()
                     .accounts
                     .iter()
-                    .any(|a| a.key == src.key && just_reset(a, now))
+                    .any(|a| a.key == src.key && just_reset(a, tried, now))
             };
             // Fresh: tried recently here, or read recently by anyone (this copy, another copy
             // or a twin folder).
@@ -166,16 +172,22 @@ fn window_visible() -> bool {
 /// seconds to report the new window, so a read that lands too early gets more tries.
 const RESET_GRACE_SECS: i64 = 30;
 
-/// Whether one of the account's windows reset after its last reading, within the grace period.
-fn just_reset(a: &Account, now: chrono::DateTime<Utc>) -> bool {
+/// Whether one of the account's windows reset after its last reading and last try, within the
+/// grace period.
+fn just_reset(
+    a: &Account,
+    tried: Option<chrono::DateTime<Utc>>,
+    now: chrono::DateTime<Utc>,
+) -> bool {
     let (Reading::Ok(groups), Some(fetched)) = (&a.reading, a.fetched_at) else {
         return false;
     };
+    let latest = tried.map_or(fetched, |t| t.max(fetched));
     groups
         .iter()
         .flat_map(|g| &g.windows)
         .filter_map(|w| w.resets_at)
-        .any(|at| at <= now && fetched < at + chrono::Duration::seconds(RESET_GRACE_SECS))
+        .any(|at| at <= now && latest < at + chrono::Duration::seconds(RESET_GRACE_SECS))
 }
 
 /// Longest a read may hold its lease before another copy assumes it died.
@@ -292,10 +304,19 @@ fn spawn_fetch(src: Source, shared: Arc<Mutex<Shared>>, ctx: eframe::egui::Conte
                 let result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (src.fetch)()))
                         .unwrap_or_else(|_| Err("resposta inesperada".into()));
-                if src.remember
-                    && let Ok(f) = &result
-                {
-                    crate::cache::save(&src.key, &f.groups, f.account.as_deref());
+                if src.remember {
+                    match &result {
+                        Ok(f) => crate::cache::save(&src.key, &f.groups, f.account.as_deref()),
+                        // A signed-out Claude account must not get its old numbers back from
+                        // the saved reading on the next tick.
+                        Err(e)
+                            if src.provider == Provider::Claude
+                                && !crate::providers::is_transient(e) =>
+                        {
+                            crate::cache::clear(&src.key)
+                        }
+                        Err(_) => {}
+                    }
                 }
                 drop(lease);
                 let mut s = shared.lock().unwrap();
@@ -359,7 +380,7 @@ fn apply(s: &mut Shared, src: &Source, result: Result<crate::providers::Fetched,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Group, Provider, Window};
+    use crate::model::{Group, Window};
     use crate::providers::Fetched;
 
     fn source(optional: bool) -> Source {
@@ -427,8 +448,11 @@ mod tests {
         let src = source(false);
         let mut s = shared_with(&src);
         apply(&mut s, &src, ok());
+        let read_at = s.accounts[0].fetched_at;
         apply(&mut s, &src, Err(crate::providers::status_error(429)));
         assert!(matches!(s.accounts[0].reading, Reading::Ok(_)));
+        // A failed read does not make the old numbers look newer.
+        assert!(read_at.is_some() && s.accounts[0].fetched_at == read_at);
         apply(
             &mut s,
             &src,
@@ -455,11 +479,15 @@ mod tests {
             fetched_at: Some(fetched),
         };
         // Read before the reset, reset now behind us: stale.
-        assert!(just_reset(&acc(now - d(300), now - d(10)), now));
+        assert!(just_reset(&acc(now - d(300), now - d(10)), None, now));
         // Reset still ahead: fresh.
-        assert!(!just_reset(&acc(now - d(300), now + d(10)), now));
+        assert!(!just_reset(&acc(now - d(300), now + d(10)), None, now));
         // Read well after the reset (the vendor kept the old window): stop retrying.
-        assert!(!just_reset(&acc(now - d(5), now - d(200)), now));
+        assert!(!just_reset(&acc(now - d(5), now - d(200)), None, now));
+        // A failed try well after the reset stops the retries too; an early one does not.
+        let failing = acc(now - d(900), now - d(200));
+        assert!(!just_reset(&failing, Some(now - d(5)), now));
+        assert!(just_reset(&failing, Some(now - d(199)), now));
     }
 
     #[test]

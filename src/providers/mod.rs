@@ -1,9 +1,9 @@
-//! Quota readers. Each one reads the local sign-in of an agent CLI and asks that vendor's own
-//! endpoint for the remaining quota. Tokens never leave this process except to their own vendor.
+//! Quota readers. Claude and Antigravity are asked through their own programs. The others read
+//! the local sign-in of an agent CLI and ask that vendor's own endpoint for the remaining quota;
+//! those tokens never leave this process except to their own vendor.
 
 mod antigravity;
 mod claude;
-mod claude_login;
 mod codex;
 mod cursor;
 mod opencode;
@@ -78,17 +78,22 @@ pub(crate) fn read_json(path: &Path) -> Result<Value, String> {
     serde_json::from_str(&text).map_err(|_| "arquivo de login ilegível".to_string())
 }
 
-/// Read a regular file of at most `MAX_FILE` bytes (checked on the open handle).
+/// Read a regular file of at most `MAX_FILE` bytes.
 pub(crate) fn read_small(path: &Path) -> Option<String> {
+    read_limited(path, MAX_FILE)
+}
+
+/// Read a regular file of at most `max` bytes (checked on the open handle).
+fn read_limited(path: &Path, max: u64) -> Option<String> {
     use std::io::Read;
     let f = std::fs::File::open(path).ok()?;
     let meta = f.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_FILE {
+    if !meta.is_file() || meta.len() > max {
         return None;
     }
     let mut s = String::new();
-    f.take(MAX_FILE + 1).read_to_string(&mut s).ok()?;
-    (s.len() as u64 <= MAX_FILE).then_some(s)
+    f.take(max + 1).read_to_string(&mut s).ok()?;
+    (s.len() as u64 <= max).then_some(s)
 }
 
 /// The account has no active subscription: its card is hidden, not shown as "no data".
@@ -99,7 +104,7 @@ pub(crate) fn is_transient(err: &str) -> bool {
     err == status_error(429)
         || err == "sem conexão"
         || err == "resposta inesperada"
-        || err == claude_login::BUSY
+        || err == claude::NO_ANSWER
         || err.starts_with("serviço respondeu 5")
 }
 

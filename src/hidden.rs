@@ -59,6 +59,7 @@ fn read_stream(mut reader: impl Read, needle: Option<String>, aborted: Arc<Atomi
     String::from_utf8_lossy(&raw).into_owned()
 }
 
+/// In `env`, an empty value removes the variable from the child.
 #[cfg(not(windows))]
 pub fn run(
     exe: &OsStr,
@@ -76,7 +77,11 @@ pub fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (k, v) in env {
-        cmd.env(k, v);
+        if v.is_empty() {
+            cmd.env_remove(k);
+        } else {
+            cmd.env(k, v);
+        }
     }
     let mut child = cmd.spawn().map_err(|_| RunError::NotFound)?;
     let out = child.stdout.take().ok_or(RunError::Failed)?;
@@ -131,12 +136,8 @@ fn build_env_block(overrides: &[(&str, &OsStr)]) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     let mut vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     for (k, v) in overrides {
-        if let Some((_, existing)) = vars
-            .iter_mut()
-            .find(|(ek, _)| ek.to_string_lossy().eq_ignore_ascii_case(k))
-        {
-            *existing = v.to_os_string();
-        } else {
+        vars.retain(|(ek, _)| !ek.to_string_lossy().eq_ignore_ascii_case(k));
+        if !v.is_empty() {
             vars.push((OsString::from(k), v.to_os_string()));
         }
     }
@@ -160,6 +161,7 @@ fn build_env_block(overrides: &[(&str, &OsStr)]) -> Vec<u16> {
     block
 }
 
+/// In `env`, an empty value removes the variable from the child.
 #[cfg(windows)]
 pub fn run(
     exe: &OsStr,
@@ -446,6 +448,14 @@ mod tests {
         )
         .unwrap();
         assert!(out.stdout.contains("hidden-ok"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_empty_value_removes_a_variable() {
+        let block = build_env_block(&[("PATH", OsStr::new(""))]);
+        let text = String::from_utf16_lossy(&block).to_ascii_uppercase();
+        assert!(!text.split(' ').any(|v| v.starts_with("PATH=")));
     }
 
     #[cfg(windows)]

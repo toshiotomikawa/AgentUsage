@@ -14,7 +14,8 @@ answer as soon as possible, and credit in the fix if you want it.
 
 ## Scope
 
-AgentUsage reads the login files that each agent's CLI keeps on your machine and sends those
-tokens only over HTTPS to that vendor's own service. Reports about how it handles those
+For Codex, Cursor and OpenCode, AgentUsage reads the login files that each CLI keeps on your
+machine and sends those tokens only over HTTPS to that vendor's own service. Claude and
+Antigravity are read by running their own programs. Reports about how it handles those
 credentials, the local snapshot it serves on `127.0.0.1`, or the programs it runs are
 especially welcome.
