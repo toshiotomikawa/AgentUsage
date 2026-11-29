@@ -214,7 +214,7 @@ AgentUsage is a custom-painted desktop dashboard built in Rust with `eframe` and
 Neutral surfaces separate the window background, cards, and tracks, while semantic colors encode quota state across every provider:
 
 - **On pace (`#009051`):** healthy remaining quota matching or ahead of elapsed window time, and active card switch tracks.
-- **Attention (`#c69035`):** 25% or less remaining, or usage more than 15% ahead of elapsed pace.
+- **Attention (`#c69035`):** 25% or less remaining, or usage more than 15% ahead of elapsed pace. Also the 12.5px line saying a Claude account's numbers are outdated.
 - **Critical (`#770001`):** under 10% remaining.
 - **Depleted (`#8f9394`):** under 0.5% remaining until reset.
 - **Close hover (`#c42b1c`):** title bar close button fill on pointer hover.

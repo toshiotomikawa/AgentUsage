@@ -448,8 +448,11 @@ mod tests {
         let src = source(false);
         let mut s = shared_with(&src);
         apply(&mut s, &src, ok());
+        let read_at = s.accounts[0].fetched_at;
         apply(&mut s, &src, Err(crate::providers::status_error(429)));
         assert!(matches!(s.accounts[0].reading, Reading::Ok(_)));
+        // A failed read does not make the old numbers look newer.
+        assert!(read_at.is_some() && s.accounts[0].fetched_at == read_at);
         apply(
             &mut s,
             &src,

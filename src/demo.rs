@@ -24,7 +24,8 @@ pub fn accounts() -> Vec<Account> {
         title: title.map(str::to_string),
         account: account.map(str::to_string),
         reading,
-        fetched_at: Some(Utc::now()),
+        // Never read, so a demo left open does not turn outdated.
+        fetched_at: None,
     };
     vec![
         acc(
