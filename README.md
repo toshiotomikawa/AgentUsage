@@ -25,7 +25,7 @@ Releases).
 - The tick on each bar is even-usage pace; a bar left of it is spending faster than time passes.
 - Corner rings, outside in: hourly, weekly, monthly (tightest window of each).
 - Hover: reset date and forecast ("runs out in 2h 10m").
-- Refresh: every 20 s (minimum 15), Claude every 12 min; **F5**,
+- Refresh: every 20 s (minimum 15), Claude every 12 min (marked as outdated once over 25 min old); **F5**,
   **Ctrl+R** or the reload button force one within those limits.
 - Windows tray: closing keeps it running; click the icon to show or hide; its menu has Open and End.
 - Title-bar menu: language (PT-BR, EN-US), theme, visible cards, GitHub, Update, and (Windows) Start with Windows, off by default, which opens it in the tray at sign-in. Saved.

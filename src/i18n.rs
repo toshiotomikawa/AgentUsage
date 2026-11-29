@@ -27,6 +27,10 @@ const DATA: &[(&str, &str)] = &[
     ("claude não encontrado", "claude not found"),
     ("claude não respondeu", "claude did not answer"),
     (
+        "desatualizado — mais de 25 min",
+        "outdated — over 25 min old",
+    ),
+    (
         "agy não conseguiu ler a cota",
         "agy could not read the quota",
     ),
@@ -127,6 +131,10 @@ mod tests {
         assert_eq!(Lang::En.data("Semanal"), "Weekly");
         assert_eq!(Lang::En.data("Auto · semanal"), "Auto · weekly");
         assert_eq!(Lang::En.data("sem conexão"), "offline");
+        assert_eq!(
+            Lang::En.data(crate::model::STALE),
+            "outdated — over 25 min old"
+        );
         assert_eq!(
             Lang::En.data("login expirado — entre de novo no Claude Code"),
             "login expired — sign in to Claude Code again"

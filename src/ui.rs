@@ -240,7 +240,7 @@ impl Dashboard {
         // Divider plus the "CARDS" caption above the card switches.
         const SECTION_H: f32 = 34.0;
         // Every card, shown or hidden, alphabetical like the grid.
-        let merged = crate::model::merge_claude(f.accounts);
+        let merged = crate::model::merge_claude(f.accounts, f.now);
         let mut cards: Vec<(String, crate::model::Provider, String)> = merged
             .iter()
             .map(|a| (a.key.clone(), a.provider, a.title().to_string()))
@@ -520,7 +520,7 @@ impl Dashboard {
         self.tweens.active = false;
 
         let full = ui.max_rect();
-        let merged = crate::model::merge_claude(f.accounts);
+        let merged = crate::model::merge_claude(f.accounts, f.now);
         let mut cards: Vec<&Account> = merged
             .iter()
             .filter(|a| !f.hidden.contains(&a.key))
@@ -900,7 +900,13 @@ impl Dashboard {
                             Align2::LEFT_TOP,
                             capitalize(&lang.data(note)),
                             FontId::proportional(12.5),
-                            pal.faint.gamma_multiply(a),
+                            // Above numbers it is a warning about them; alone, a plain reason.
+                            if g.windows.is_empty() {
+                                pal.faint
+                            } else {
+                                pal.status(Status::Warning)
+                            }
+                            .gamma_multiply(a),
                         );
                         y += NOTE_H;
                     }
@@ -1146,7 +1152,7 @@ fn grid_rows(cards: &[&Account], cols: usize, m: &Metrics) -> (Vec<(f32, f32)>, 
     (out, total)
 }
 
-/// Height of the line that says why a group has no windows.
+/// Height of a group's note line.
 const NOTE_H: f32 = 22.0;
 
 /// Height of a card whose content ends exactly `pad` above its bottom edge, like the top.

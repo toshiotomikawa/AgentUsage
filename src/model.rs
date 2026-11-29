@@ -113,7 +113,8 @@ pub struct Group {
     /// Empty for providers with a single group.
     pub name: String,
     pub windows: Vec<Window>,
-    /// Why the group has no windows (a Claude account that cannot be read right now).
+    /// A line under the group's name: why it has no windows (a Claude account that cannot be
+    /// read right now), or that its numbers are old.
     pub note: Option<String>,
 }
 
@@ -183,9 +184,20 @@ impl Account {
     }
 }
 
+/// A Claude reading this old has missed two reads in a row (one every 12 minutes, plus a minute
+/// for the read itself to land).
+const CLAUDE_STALE_SECS: i64 = 25 * 60;
+
+/// Said above numbers that are no longer current.
+pub const STALE: &str = "desatualizado — mais de 25 min";
+
 /// All Claude accounts as one card, one group per account (alphabetical). Folders signed in to
-/// the same account show once, with the most recent reading.
-pub fn merge_claude(accounts: &[Account]) -> Vec<Account> {
+/// the same account show once, with the most recent reading, marked when it is old.
+pub fn merge_claude(accounts: &[Account], now: DateTime<Utc>) -> Vec<Account> {
+    let stale = |a: &Account| {
+        a.fetched_at
+            .is_some_and(|t| (now - t).num_seconds() >= CLAUDE_STALE_SECS)
+    };
     let (claude, mut out): (Vec<&Account>, Vec<&Account>) = accounts
         .iter()
         .partition(|a| a.provider == Provider::Claude);
@@ -220,10 +232,10 @@ pub fn merge_claude(accounts: &[Account]) -> Vec<Account> {
         let single = ok.len() == 1 && down.is_empty();
         let mut groups: Vec<Group> = ok
             .iter()
-            .map(|(name, _, groups)| Group {
+            .map(|(name, a, groups)| Group {
                 name: if single { String::new() } else { name.clone() },
                 windows: groups.iter().flat_map(|g| g.windows.clone()).collect(),
-                note: None,
+                note: stale(a).then(|| STALE.to_string()),
             })
             .chain(down.into_iter().map(|(name, reason)| Group {
                 name,
@@ -330,6 +342,35 @@ mod limit_tests {
         }
     }
 
+    fn at(secs: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, 0).unwrap()
+    }
+
+    #[test]
+    fn old_claude_numbers_are_marked() {
+        let notes = |accs: &[Account], now: i64| -> Vec<Option<String>> {
+            let Reading::Ok(groups) = &merge_claude(accs, at(now))[0].reading else {
+                panic!()
+            };
+            assert!(groups.iter().all(|g| !g.windows.is_empty()));
+            groups.iter().map(|g| g.note.clone()).collect()
+        };
+        let one = [claude("c0", "a", 0.5, 0)];
+        // One missed read (the next one lands at about 24 minutes) is not marked.
+        assert_eq!(notes(&one, CLAUDE_STALE_SECS - 1), [None]);
+        assert_eq!(notes(&one, CLAUDE_STALE_SECS), [Some(STALE.to_string())]);
+        // Each account on its own, and a twin folder's newer reading counts for both.
+        let accs = [
+            claude("c0", "a", 0.5, 0),
+            claude("c1", "b", 0.5, 0),
+            claude("c2", "b", 0.4, 1000),
+        ];
+        assert_eq!(
+            notes(&accs, CLAUDE_STALE_SECS),
+            [Some(STALE.to_string()), None]
+        );
+    }
+
     #[test]
     fn claude_accounts_merge_into_one_card() {
         let accs = vec![
@@ -337,7 +378,7 @@ mod limit_tests {
             claude("c1", "a", 0.9, 10),
             claude("c2", "b", 0.4, 20),
         ];
-        let out = merge_claude(&accs);
+        let out = merge_claude(&accs, at(30));
         assert_eq!(out.len(), 1);
         let Reading::Ok(groups) = &out[0].reading else {
             panic!()
@@ -359,7 +400,7 @@ mod limit_tests {
         let mut twin = claude("c3", "wife", 0.1, 1);
         twin.reading = Reading::Unavailable("sem conexão".into());
         let accs = vec![out_acc, claude("c1", "wife", 1.0, 10), twin];
-        let out = merge_claude(&accs);
+        let out = merge_claude(&accs, at(30));
         let Reading::Ok(groups) = &out[0].reading else {
             panic!()
         };

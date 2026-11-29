@@ -87,7 +87,7 @@ fn serve(mut stream: TcpStream, shared: &Mutex<Shared>) {
 
 pub fn snapshot(accounts: &[Account], hidden: &[String]) -> Value {
     let en = crate::i18n::Lang::En;
-    let cards: Vec<Value> = crate::model::merge_claude(accounts)
+    let cards: Vec<Value> = crate::model::merge_claude(accounts, chrono::Utc::now())
         .iter()
         .filter(|a| !hidden.contains(&a.key))
         .map(|a| {
