@@ -21,6 +21,12 @@ const DATA: &[(&str, &str)] = &[
     ("limite", "limit"),
     ("agy falhou", "agy failed"),
     (
+        "claude chamou o modelo — leitura parada",
+        "claude called the model — reading stopped",
+    ),
+    ("claude não encontrado", "claude not found"),
+    ("claude não respondeu", "claude did not answer"),
+    (
         "agy não conseguiu ler a cota",
         "agy could not read the quota",
     ),
@@ -55,10 +61,6 @@ const DATA: &[(&str, &str)] = &[
     (
         "login expirado — entre de novo no Claude Code",
         "login expired — sign in to Claude Code again",
-    ),
-    (
-        "login em renovação — tentando de novo em breve",
-        "renewing sign-in — retrying soon",
     ),
     (
         "limite de consultas — tentando de novo em breve",

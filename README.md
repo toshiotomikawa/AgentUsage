@@ -25,19 +25,23 @@ Releases).
 - The tick on each bar is even-usage pace; a bar left of it is spending faster than time passes.
 - Corner rings, outside in: hourly, weekly, monthly (tightest window of each).
 - Hover: reset date and forecast ("runs out in 2h 10m").
-- Refresh: every 20 s (minimum 15), Claude every 5 min (longer when the service asks); **F5**,
+- Refresh: every 20 s (minimum 15), Claude every 12 min; **F5**,
   **Ctrl+R** or the reload button force one within those limits.
 - Windows tray: closing keeps it running; click the icon to show or hide; its menu has Open and End.
 - Title-bar menu: language (PT-BR, EN-US), theme, visible cards, GitHub, Update, and (Windows) Start with Windows, off by default, which opens it in the tray at sign-in. Saved.
 
 ## Data
 
-Each login is read locally and sent only to that vendor, over HTTPS, without redirects. An
-expired Claude login is renewed the way Claude Code does it and written back to the same file.
+Claude is read through the official Claude Code program, which must be installed and recent: AgentUsage runs
+`claude -p /usage` (no tokens spent), then takes the limits and the account name from that
+account's `.claude.json`. It never reads or changes the Claude sign-in. Each run uses about 300 MB
+for a few seconds, one account at a time.
+
+The other logins are read locally and sent only to that vendor, over HTTPS, without redirects.
 
 | Agent | Login read | Query |
 | --- | --- | --- |
-| Claude | `~/.claude/.credentials.json` (and `~/.claude-*`) | `api.anthropic.com/api/oauth/usage` |
+| Claude | `claude` session (`~/.claude` and `~/.claude-*`) | `claude -p /usage` (no tokens spent) |
 | Codex | `~/.codex/auth.json` | `chatgpt.com/backend-api/wham/usage` |
 | Cursor & Grok | `%APPDATA%/Cursor/auth.json` | `api2.cursor.sh` (DashboardService) |
 | OpenCode Go | `~/.local/share/opencode` | `opencode.ai/zen/go/v1/usage` |
