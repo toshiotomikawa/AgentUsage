@@ -35,7 +35,7 @@ Releases).
 Claude is read through the official Claude Code program, which must be installed and recent: AgentUsage runs
 `claude -p /usage` (no tokens spent), then takes the limits and the account name from that
 account's `.claude.json`. It never reads or changes the Claude sign-in. Each run uses about 300 MB
-for a few seconds, one account at a time.
+for a few seconds.
 
 The other logins are read locally and sent only to that vendor, over HTTPS, without redirects.
 
