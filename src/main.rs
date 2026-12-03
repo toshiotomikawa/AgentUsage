@@ -392,7 +392,7 @@ fn main() -> eframe::Result {
     update::clean_up();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("AgentUsage")
+            .with_title(chrome::WINDOW_TITLE)
             .with_app_id("agent-usage")
             .with_inner_size(args.size)
             .with_min_inner_size([400.0, 460.0])

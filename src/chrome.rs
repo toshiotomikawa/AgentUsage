@@ -17,6 +17,11 @@ fn maximized(ui: &Ui) -> bool {
     ui.input(|i| i.viewport().maximized.unwrap_or(false))
 }
 
+/// The version as it follows the name, so any screenshot says which one is running.
+const VERSION_PART: &str = concat!(" · ", env!("CARGO_PKG_VERSION"));
+/// The window's title in the taskbar and the window switcher: name and version.
+pub const WINDOW_TITLE: &str = concat!("AgentUsage", " · ", env!("CARGO_PKG_VERSION"));
+
 /// Paint the title bar at the top of `full`; returns the bar and the x where the window
 /// buttons begin (the app's own buttons go left of it).
 pub fn title_bar(
@@ -47,12 +52,20 @@ pub fn title_bar(
     let ink = if focused { pal.text } else { pal.muted };
     let icon = Rect::from_center_size(pos2(bar.left() + 20.0, bar.center().y), vec2(16.0, 16.0));
     icons.paint_logo(ui, icon, ink);
-    p.text(
+    let font = FontId::new(12.5, FontFamily::Name(SEMIBOLD.into()));
+    let name = p.text(
         pos2(icon.right() + 8.0, bar.center().y),
         Align2::LEFT_CENTER,
         "AgentUsage",
-        FontId::new(12.5, FontFamily::Name(SEMIBOLD.into())),
+        font.clone(),
         ink.gamma_multiply(0.85),
+    );
+    p.text(
+        pos2(name.right(), bar.center().y),
+        Align2::LEFT_CENTER,
+        VERSION_PART,
+        font,
+        pal.muted,
     );
 
     // Window buttons, right to left: close, maximize/restore, minimize.
@@ -212,4 +225,16 @@ fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
         l(a.b(), b.b()),
         l(a.a(), b.a()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_title_names_the_version() {
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(WINDOW_TITLE, format!("AgentUsage · {version}"));
+        assert_eq!(format!("AgentUsage{VERSION_PART}"), WINDOW_TITLE);
+    }
 }

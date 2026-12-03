@@ -167,7 +167,7 @@ pub fn focus_running(quiet: bool) -> bool {
     unsafe extern "system" fn each(h: HWND, found: LPARAM) -> i32 {
         let mut buf = [0u16; 64];
         let n = unsafe { GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32) };
-        if String::from_utf16_lossy(&buf[..n.max(0) as usize]) != TITLE {
+        if !is_app_title(&String::from_utf16_lossy(&buf[..n.max(0) as usize])) {
             return 1;
         }
         let mut pid = 0;
@@ -187,6 +187,13 @@ pub fn focus_running(quiet: bool) -> bool {
         show(found);
     }
     true
+}
+
+/// Whether a window title is the app's: the name alone (0.1.5 and older) or with any version.
+fn is_app_title(title: &str) -> bool {
+    title
+        .strip_prefix(TITLE)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(" · "))
 }
 
 /// Whether process `pid` runs an executable with this app's file name (a folder window named
@@ -216,5 +223,19 @@ fn is_this_app(pid: u32) -> bool {
             && std::path::Path::new(&String::from_utf16_lossy(&buf[..len as usize]))
                 .file_name()
                 .is_some_and(|n| n.eq_ignore_ascii_case(&mine))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_copy_finds_the_window_whatever_its_version() {
+        assert!(is_app_title(crate::chrome::WINDOW_TITLE));
+        assert!(is_app_title("AgentUsage"));
+        assert!(is_app_title("AgentUsage · 9.9.9"));
+        assert!(!is_app_title("AgentUsage - notes"));
+        assert!(!is_app_title("AgentUsageMobile"));
     }
 }
