@@ -71,10 +71,9 @@ fn serve(mut stream: TcpStream, shared: &Mutex<Shared>) {
             .lock()
             .map(|s| s.accounts.clone())
             .unwrap_or_default();
-        (
-            "200 OK",
-            snapshot(&accounts, &Prefs::load().hidden).to_string(),
-        )
+        let prefs = Prefs::load();
+        let accounts = crate::model::visible(&accounts, &prefs.shown);
+        ("200 OK", snapshot(&accounts, &prefs.hidden).to_string())
     } else {
         ("404 Not Found", "{}".to_string())
     };

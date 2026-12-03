@@ -1,5 +1,6 @@
 //! Provider-neutral quota model. Every provider is normalized to "fraction remaining".
 
+use crate::providers::INACTIVE;
 use chrono::{DateTime, Utc};
 use std::time::Duration;
 
@@ -139,6 +140,19 @@ pub struct Account {
 }
 
 impl Account {
+    /// Hid itself: its subscription is gone (`providers::INACTIVE`).
+    pub fn inactive(&self) -> bool {
+        matches!(&self.reading, Reading::Unavailable(r) if r == INACTIVE)
+    }
+
+    /// Key of the card this account is drawn on (all Claude accounts share one).
+    pub fn card_key(&self) -> &str {
+        match self.provider {
+            Provider::Claude => "claude",
+            _ => &self.key,
+        }
+    }
+
     pub fn title(&self) -> &str {
         self.title.as_deref().unwrap_or(self.provider.name())
     }
@@ -184,6 +198,15 @@ impl Account {
     }
 }
 
+/// What can be drawn: all but the accounts that hid themselves and were not turned back on.
+pub fn visible(accounts: &[Account], shown: &[String]) -> Vec<Account> {
+    accounts
+        .iter()
+        .filter(|a| !a.inactive() || shown.contains(&a.key))
+        .cloned()
+        .collect()
+}
+
 /// A Claude reading this old has missed two reads in a row (one every 12 minutes, plus a minute
 /// for the read itself to land).
 const CLAUDE_STALE_SECS: i64 = 25 * 60;
@@ -223,7 +246,12 @@ pub fn merge_claude(accounts: &[Account], now: DateTime<Utc>) -> Vec<Account> {
         if let Reading::Unavailable(r) = &a.reading {
             let name = a.account.clone().unwrap_or_default();
             if !ok.iter().any(|(n, _, _)| *n == name) && !down.iter().any(|(n, _)| *n == name) {
-                down.push((name, r.clone()));
+                // Turned back on by the user, an account without a subscription says both.
+                let note = match r.as_str() {
+                    INACTIVE => format!("sem dados · {r}"),
+                    _ => r.clone(),
+                };
+                down.push((name, note));
             }
         }
     }

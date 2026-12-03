@@ -96,7 +96,8 @@ fn read_limited(path: &Path, max: u64) -> Option<String> {
     (s.len() as u64 <= max).then_some(s)
 }
 
-/// The account has no active subscription: its card is hidden, not shown as "no data".
+/// The account has no active subscription: it hides itself, and shows "no data" if the user
+/// turns it back on from the menu.
 pub(crate) const INACTIVE: &str = "assinatura inativa";
 
 /// A failure that says nothing about whether the account exists (rate limit, network, server).

@@ -237,7 +237,7 @@ Runtime font loading reads `GoogleSans-Regular.ttf` and `GoogleSans-SemiBold.ttf
 
 ## Layout
 
-A custom 38px title bar sits above the main dashboard, with 46px-wide window controls on the right and an app logo plus 12.5px title on the left. Two 28px round buttons (refresh and menu) align above the top-right corner of the card grid with a 12px gap. While a newer release waits, a 6px dot sits on the menu button's upper right edge, and its tooltip and accessible name say so.
+A custom 38px title bar sits above the main dashboard, with 46px-wide window controls on the right and an app logo plus 12.5px title on the left. Two 28px round buttons (refresh and menu) align above the top-right corner of the card grid with a 12px gap. While a newer release waits, a 6px dot sits on the menu button's upper right edge, and its tooltip and accessible name say so. The menu's card list also has a switch, off at first, for each account that hid itself for lack of a subscription, named with the account when the provider has several; a long name clips before the switch.
 
 Cards arrange in an alphabetical row-major grid up to 1280px wide, using 1 column below 620px, 2 columns at 620px+, and 3 columns at 980px+, with a 220px minimum card width. Every card in a row shares the tallest card's height, and an incomplete final row stays left-aligned. When cards overflow vertically, density scales from `1.0` down to `0.6` in `0.05` steps, and window zoom steps down from `1.0` to `0.5` so everything fits without scrolling.
 

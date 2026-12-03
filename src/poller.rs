@@ -24,26 +24,15 @@ pub struct Poller {
 }
 
 impl Poller {
-    pub fn start(sources: Vec<Source>, every: Duration, ctx: eframe::egui::Context) -> Self {
-        let accounts = sources
-            .iter()
-            .map(|s| {
-                // A slow source starts from its last saved reading until the fresh one lands.
-                let saved = s.remember.then(|| crate::cache::load(&s.key)).flatten();
-                let (reading, fetched_at, account) = match saved {
-                    Some((groups, at, who)) => (Reading::Ok(groups), Some(at), who),
-                    None => (Reading::Loading, None, None),
-                };
-                Account {
-                    key: s.key.clone(),
-                    provider: s.provider,
-                    title: None,
-                    account: account.or_else(|| s.account.clone()),
-                    reading,
-                    fetched_at,
-                }
-            })
-            .collect();
+    /// `discover` lists the accounts; it is asked again on every poll and refresh, so one signed
+    /// in while the app runs shows up without a restart.
+    pub fn start(
+        discover: impl Fn() -> Vec<Source> + Send + 'static,
+        every: Duration,
+        ctx: eframe::egui::Context,
+    ) -> Self {
+        let sources = discover();
+        let accounts = sources.iter().map(first_account).collect();
         let shared = Arc::new(Mutex::new(Shared {
             accounts,
             ..Default::default()
@@ -52,7 +41,7 @@ impl Poller {
         let s2 = shared.clone();
         std::thread::Builder::new()
             .name("poller".into())
-            .spawn(move || run(sources, every, rx, s2, ctx))
+            .spawn(move || run(sources, discover, every, rx, s2, ctx))
             .expect("spawn poller");
         Self { shared, trigger }
     }
@@ -62,8 +51,38 @@ impl Poller {
     }
 }
 
+/// What shows for a source before its first read.
+fn first_account(s: &Source) -> Account {
+    // A slow source starts from its last saved reading until the fresh one lands.
+    let saved = s.remember.then(|| crate::cache::load(&s.key)).flatten();
+    let (reading, fetched_at, account) = match saved {
+        Some((groups, at, who)) => (Reading::Ok(groups), Some(at), who),
+        None => (Reading::Loading, None, None),
+    };
+    Account {
+        key: s.key.clone(),
+        provider: s.provider,
+        title: None,
+        account: account.or_else(|| s.account.clone()),
+        reading,
+        fetched_at,
+    }
+}
+
+/// Take the sources that showed up since the app started. None is ever dropped here.
+fn add_new(sources: &mut Vec<Source>, found: Vec<Source>, shared: &Mutex<Shared>) {
+    for src in found {
+        if !sources.iter().any(|s| s.key == src.key) {
+            let account = first_account(&src);
+            shared.lock().unwrap().accounts.push(account);
+            sources.push(src);
+        }
+    }
+}
+
 fn run(
-    sources: Vec<Source>,
+    mut sources: Vec<Source>,
+    discover: impl Fn() -> Vec<Source>,
     every: Duration,
     rx: Receiver<()>,
     shared: Arc<Mutex<Shared>>,
@@ -72,6 +91,7 @@ fn run(
     let mut last_run: HashMap<String, Instant> = HashMap::new();
     let mut manual = false;
     loop {
+        add_new(&mut sources, discover(), &shared);
         {
             let mut s = shared.lock().unwrap();
             s.last_refresh = Some(Utc::now());
@@ -336,6 +356,10 @@ fn spawn_fetch(src: Source, shared: Arc<Mutex<Shared>>, ctx: eframe::egui::Conte
     true
 }
 
+/// How long old Claude numbers outlive reads that keep failing. Past the length of the 5-hour
+/// window they say nothing about it, so "no data" and the reason replace them.
+const CLAUDE_KEEP_SECS: i64 = 5 * 60 * 60;
+
 fn apply(s: &mut Shared, src: &Source, result: Result<crate::providers::Fetched, String>) {
     let pos = s.accounts.iter().position(|a| a.key == src.key);
     match result {
@@ -361,14 +385,37 @@ fn apply(s: &mut Shared, src: &Source, result: Result<crate::providers::Fetched,
             acc.fetched_at = Some(Utc::now());
         }
         Err(e) => {
-            let Some(i) = pos else { return };
+            let inactive = e == crate::providers::INACTIVE;
+            let i = match pos {
+                Some(i) => i,
+                // Listed even if it was gone, so the menu can offer to show it.
+                None if inactive => {
+                    s.accounts.push(first_account(src));
+                    s.accounts.len() - 1
+                }
+                None => return,
+            };
             let transient = crate::providers::is_transient(&e);
             let acc = &mut s.accounts[i];
-            if transient && matches!(acc.reading, Reading::Ok(_)) {
-                // Keep the last good reading through a rate limit or a network blip.
-            } else if e == crate::providers::INACTIVE || (src.optional && !transient) {
+            let has_numbers = matches!(acc.reading, Reading::Ok(_));
+            let outdated = src.provider == Provider::Claude
+                && acc
+                    .fetched_at
+                    .is_some_and(|t| (Utc::now() - t).num_seconds() >= CLAUDE_KEEP_SECS);
+            if transient && ((has_numbers && !outdated) || acc.inactive()) {
+                // Keep the last good reading through a rate limit or a network blip, and an
+                // account that hid itself stays hidden.
+            } else if inactive {
+                acc.reading = Reading::Unavailable(e);
+                // When it was found out: only a newer reading of a twin folder replaces it.
+                acc.fetched_at = Some(Utc::now());
+            } else if src.optional && !transient {
                 s.accounts.remove(i);
             } else {
+                // Or the saved reading would bring the old numbers back on the next tick.
+                if has_numbers && transient && src.remember {
+                    crate::cache::clear(&src.key);
+                }
                 // A lasting failure (expired login, signed out) replaces old numbers, which
                 // would otherwise pass for current ones.
                 acc.reading = Reading::Unavailable(e);
@@ -501,27 +548,129 @@ mod tests {
     }
 
     #[test]
-    fn inactive_subscription_hides_the_card() {
+    fn inactive_subscription_hides_until_turned_on_or_read_again() {
+        use crate::model::{merge_claude, visible};
+        for optional in [false, true] {
+            let src = source(optional);
+            let mut s = shared_with(&src);
+            apply(&mut s, &src, ok());
+            apply(&mut s, &src, Err(crate::providers::INACTIVE.into()));
+            // Hidden on its own, and a passing failure changes nothing.
+            apply(&mut s, &src, Err(crate::providers::status_error(429)));
+            assert!(s.accounts[0].inactive());
+            assert!(visible(&s.accounts, &[]).is_empty());
+            // Turned back on: no data and the reason, none of the old numbers.
+            let on = visible(&s.accounts, std::slice::from_ref(&src.key));
+            let card = &merge_claude(&on, Utc::now())[0];
+            assert!(matches!(&card.reading,
+                Reading::Unavailable(r) if r == crate::providers::INACTIVE));
+            assert_eq!(card.windows().count(), 0);
+            // Beside an account that reads, it keeps its place on the card and says both.
+            let mut two = on.clone();
+            two.push(Account {
+                key: "other".into(),
+                account: Some("other".into()),
+                reading: Reading::Ok(ok().unwrap().groups),
+                ..on[0].clone()
+            });
+            let Reading::Ok(groups) = &merge_claude(&two, Utc::now())[0].reading else {
+                panic!("one account reads");
+            };
+            let gone = groups.iter().find(|g| g.windows.is_empty()).unwrap();
+            assert_eq!(gone.note.as_deref(), Some("sem dados · assinatura inativa"));
+            apply(&mut s, &src, ok());
+            assert_eq!(visible(&s.accounts, &[]).len(), 1);
+        }
+        // An extra account removed earlier is listed again once it is known to be inactive.
+        let src = source(true);
+        let mut s = Shared::default();
+        apply(&mut s, &src, Err(crate::providers::INACTIVE.into()));
+        assert!(s.accounts[0].inactive());
+    }
+
+    #[test]
+    fn old_claude_numbers_end_after_failing_for_too_long() {
         let src = source(false);
         let mut s = shared_with(&src);
-        apply(&mut s, &src, ok());
-        apply(&mut s, &src, Err(crate::providers::INACTIVE.into()));
-        assert!(s.accounts.is_empty());
-        apply(&mut s, &src, ok());
-        assert_eq!(s.accounts.len(), 1);
+        let aged = |s: &mut Shared, secs| {
+            apply(s, &src, ok());
+            s.accounts[0].fetched_at = Some(Utc::now() - chrono::Duration::seconds(secs));
+            apply(s, &src, Err("resposta inesperada".into()));
+        };
+        aged(&mut s, CLAUDE_KEEP_SECS - 60);
+        assert!(matches!(s.accounts[0].reading, Reading::Ok(_)));
+        aged(&mut s, CLAUDE_KEEP_SECS);
+        assert!(matches!(&s.accounts[0].reading,
+            Reading::Unavailable(r) if r == "resposta inesperada"));
+        // Other vendors keep theirs, as before.
+        let mut other = source(false);
+        other.provider = Provider::Codex;
+        let mut s = shared_with(&other);
+        apply(&mut s, &other, ok());
+        s.accounts[0].fetched_at = Some(Utc::now() - chrono::Duration::days(2));
+        apply(&mut s, &other, Err("resposta inesperada".into()));
+        assert!(matches!(s.accounts[0].reading, Reading::Ok(_)));
+    }
+
+    #[test]
+    fn an_account_added_later_appears_on_refresh_and_on_the_timer() {
+        let named = |key: &str| {
+            let mut src = source(false);
+            src.key = key.into();
+            src.fetch = Arc::new(ok);
+            src
+        };
+        for manual in [false, true] {
+            let found = Arc::new(Mutex::new(vec!["one"]));
+            let every = if manual {
+                Duration::from_secs(3600)
+            } else {
+                Duration::from_millis(10)
+            };
+            let poller = Poller::start(
+                {
+                    let found = found.clone();
+                    move || found.lock().unwrap().iter().map(|k| named(k)).collect()
+                },
+                every,
+                eframe::egui::Context::default(),
+            );
+            let read = || {
+                let s = poller.shared.lock().unwrap();
+                let ok = s
+                    .accounts
+                    .iter()
+                    .filter(|a| matches!(a.reading, Reading::Ok(_)));
+                (s.accounts.len(), ok.count())
+            };
+            wait_for(&|| read() == (1, 1));
+            found.lock().unwrap().push("two");
+            if manual {
+                poller.refresh();
+            }
+            wait_for(&|| read() == (2, 2));
+            // Found again and again, added once; gone from the list, still kept.
+            found.lock().unwrap().remove(0);
+            if manual {
+                poller.refresh();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(read(), (2, 2));
+        }
+    }
+
+    fn wait_for(done: &dyn Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < end, "timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Runs the real polling loop: a hidden account must still be read, by the timer and by a
     /// manual refresh, and return with the first good reading.
     #[test]
     fn a_hidden_account_is_still_read_and_returns() {
-        let wait_for = |done: &dyn Fn() -> bool| {
-            let end = Instant::now() + Duration::from_secs(10);
-            while !done() {
-                assert!(Instant::now() < end, "timed out");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
         let refused = [
             (false, crate::providers::INACTIVE),
             (true, "login expirado — entre de novo no Claude Code"),
@@ -546,8 +695,15 @@ mod tests {
                 } else {
                     Duration::from_millis(10)
                 };
-                let poller = Poller::start(vec![src], every, eframe::egui::Context::default());
-                let shown = || poller.shared.lock().unwrap().accounts.len();
+                let poller = Poller::start(
+                    move || vec![src.clone()],
+                    every,
+                    eframe::egui::Context::default(),
+                );
+                let shown = || {
+                    let s = poller.shared.lock().unwrap();
+                    crate::model::visible(&s.accounts, &[]).len()
+                };
                 let idle = || poller.shared.lock().unwrap().in_flight == 0;
                 let read_again = || {
                     let before = *reads.lock().unwrap();
@@ -559,7 +715,7 @@ mod tests {
                     });
                 };
 
-                wait_for(&|| shown() == 0);
+                wait_for(&|| shown() == 0 && idle() && *reads.lock().unwrap() > 0);
                 // A rate limit while hidden changes nothing and does not end the retries.
                 *answer.lock().unwrap() = Err(crate::providers::status_error(429));
                 read_again();

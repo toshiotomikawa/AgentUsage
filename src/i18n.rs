@@ -58,6 +58,8 @@ const DATA: &[(&str, &str)] = &[
     ("não conectado", "not connected"),
     ("sem assinatura go", "no Go subscription"),
     ("sem assinatura", "no subscription"),
+    ("assinatura inativa", "inactive subscription"),
+    ("sem dados", "no data"),
     ("arquivo de login ilegível", "unreadable login file"),
     (
         "login expirado — abra o agente para renovar",
@@ -149,6 +151,10 @@ mod tests {
             "service answered 500"
         );
         assert_eq!(Lang::En.data("sem assinatura"), "no subscription");
+        assert_eq!(
+            Lang::En.data(crate::providers::INACTIVE),
+            "inactive subscription"
+        );
         assert_eq!(Lang::En.data("Gemini 4 Argon"), "Gemini 4 Argon");
         assert_eq!(Lang::Pt.data("Semanal"), "Semanal");
     }

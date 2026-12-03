@@ -28,6 +28,10 @@ GitHub's digest, swaps it in and restarts (elsewhere it opens Releases).
 - Hover: reset date and forecast ("runs out in 2h 10m").
 - Refresh: every 20 s (minimum 15), Claude every 12 min (marked as outdated once over 25 min old); **F5**,
   **Ctrl+R** or the reload button force one within those limits.
+- A Claude or Codex account whose subscription is gone hides by itself and returns once it reads
+  again; turned on from the menu meanwhile, it shows "No data" and the reason. Claude numbers that
+  keep failing to refresh give way to the reason after 5 hours.
+- A Claude account signed in while the app runs appears by itself.
 - Windows tray: closing keeps it running; click the icon to show or hide; its menu has Open and End.
 - Title-bar menu: language (PT-BR, EN-US), theme, visible cards, GitHub, Update, and (Windows) Start with Windows, off by default, which opens it in the tray at sign-in. Saved.
 

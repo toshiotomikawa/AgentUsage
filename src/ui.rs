@@ -4,8 +4,8 @@
 use crate::anim::{Tweens, ease_in_out, ease_out_cubic};
 use crate::i18n::Lang;
 use crate::icons;
-use crate::model::{Account, Reading, Status, Window};
-use crate::prefs::ThemeMode;
+use crate::model::{Account, Provider, Reading, Status, Window};
+use crate::prefs::{Prefs, ThemeMode};
 use crate::theme::{Palette, SEMIBOLD};
 use crate::update::State as UpdateState;
 use chrono::{DateTime, Local, Utc};
@@ -23,8 +23,8 @@ pub struct Frame<'a> {
     pub lang: Lang,
     pub theme: ThemeMode,
     pub update: UpdateState,
-    /// Cards the user hid (card keys).
-    pub hidden: &'a [String],
+    /// The user's choices, for the cards to hide or show.
+    pub prefs: &'a Prefs,
     /// Whether Windows starts the app at sign-in; None hides the switch.
     pub autostart: Option<bool>,
 }
@@ -39,6 +39,8 @@ pub struct Actions {
     pub install_update: bool,
     /// Show or hide this card.
     pub toggle_card: Option<String>,
+    /// Show or hide an account that has no subscription: (account key, card key).
+    pub toggle_inactive: Option<(String, String)>,
     /// Turn starting with Windows on or off.
     pub toggle_autostart: bool,
 }
@@ -252,17 +254,7 @@ impl Dashboard {
         const MENU_PAD: f32 = 6.0;
         // Divider plus the "CARDS" caption above the card switches.
         const SECTION_H: f32 = 34.0;
-        // Every card, shown or hidden, alphabetical like the grid.
-        let merged = crate::model::merge_claude(f.accounts, f.now);
-        let mut cards: Vec<(String, crate::model::Provider, String)> = merged
-            .iter()
-            .map(|a| (a.key.clone(), a.provider, a.title().to_string()))
-            .collect();
-        cards.sort_by(|a, b| {
-            a.2.to_lowercase()
-                .cmp(&b.2.to_lowercase())
-                .then(a.0.cmp(&b.0))
-        });
+        let cards = switches(f.accounts, f.prefs, f.now);
         let cards_h = if cards.is_empty() {
             0.0
         } else {
@@ -408,7 +400,7 @@ impl Dashboard {
                         }
                     }
                     // Card switches: each card can be hidden and shown again.
-                    let mut toggled = None;
+                    let mut toggled: Option<Switch> = None;
                     if !cards.is_empty() {
                         let top = rect.top() + MENU_PAD + items_h;
                         p.line_segment(
@@ -425,7 +417,8 @@ impl Dashboard {
                             FontId::new(10.5, FontFamily::Name(SEMIBOLD.into())),
                             pal.faint.gamma_multiply(shown),
                         );
-                        for (i, (key, provider, title)) in cards.iter().enumerate() {
+                        for (i, card) in cards.iter().enumerate() {
+                            let key = &card.key;
                             let r = Rect::from_min_size(
                                 pos2(rect.left() + MENU_PAD, top + SECTION_H + i as f32 * ITEM_H),
                                 vec2(MENU_W - MENU_PAD * 2.0, ITEM_H),
@@ -442,7 +435,7 @@ impl Dashboard {
                             );
                             let on = ui.ctx().animate_bool_with_time(
                                 ui.scope_id().with(("card-sw-on", key)),
-                                !f.hidden.contains(key),
+                                card.on,
                                 0.2,
                             );
                             if h > 0.0 {
@@ -457,28 +450,38 @@ impl Dashboard {
                             let ic = pos2(r.left() + 18.0, r.center().y);
                             icons::paint_provider(
                                 ui,
-                                *provider,
+                                card.provider,
                                 Rect::from_center_size(ic, vec2(14.0, 14.0)),
                                 ink,
                                 shown,
                             );
-                            p.text(
+                            // A long account name stops short of the switch.
+                            let room =
+                                Rect::from_x_y_ranges(r.left()..=r.right() - 42.0, r.y_range());
+                            p.with_clip_rect(room).text(
                                 pos2(r.left() + 40.0, r.center().y + 0.5),
                                 Align2::LEFT_CENTER,
-                                title,
+                                &card.title,
                                 FontId::proportional(12.5),
                                 ink,
                             );
                             switch(&p, pal, pos2(r.right() - 22.0, r.center().y), on, shown);
                             if resp.clicked() {
-                                toggled = Some(key.clone());
+                                toggled = Some(card.clone());
                             }
                         }
                     }
                     (chosen, toggled)
                 });
             let (chosen, toggled) = area.inner;
-            act.toggle_card = toggled;
+            match toggled {
+                Some(Switch {
+                    key,
+                    card: Some(card),
+                    ..
+                }) => act.toggle_inactive = Some((key, card)),
+                other => act.toggle_card = other.map(|s| s.key),
+            }
             match chosen {
                 Some(Item::Lang) => act.toggle_lang = true,
                 Some(Item::Theme) => act.cycle_theme = true,
@@ -533,10 +536,11 @@ impl Dashboard {
         self.tweens.active = false;
 
         let full = ui.max_rect();
-        let merged = crate::model::merge_claude(f.accounts, f.now);
+        let showing = crate::model::visible(f.accounts, &f.prefs.shown);
+        let merged = crate::model::merge_claude(&showing, f.now);
         let mut cards: Vec<&Account> = merged
             .iter()
-            .filter(|a| !f.hidden.contains(&a.key))
+            .filter(|a| !f.prefs.hidden.contains(&a.key))
             .collect();
         cards.sort_by(|a, b| {
             a.title()
@@ -655,7 +659,7 @@ impl Dashboard {
                         idx += 1;
                     }
                 }
-                if cards.is_empty() && !merged.is_empty() {
+                if cards.is_empty() && !f.accounts.is_empty() {
                     ui.painter().text(
                         full.center(),
                         Align2::CENTER_CENTER,
@@ -1190,6 +1194,56 @@ fn card_height(a: &Account, m: &Metrics) -> f32 {
         }
     };
     m.pad * 2.0 + m.head + m.gap * BODY_GAP + body
+}
+
+/// One switch of the menu's card list.
+#[derive(Clone)]
+struct Switch {
+    key: String,
+    provider: Provider,
+    title: String,
+    on: bool,
+    /// Set for an account that hid itself: the card it shows on.
+    card: Option<String>,
+}
+
+/// Every card, shown or hidden, plus each account that hid itself, alphabetical like the grid.
+fn switches(accounts: &[Account], prefs: &Prefs, now: DateTime<Utc>) -> Vec<Switch> {
+    let (gone, active): (Vec<&Account>, Vec<&Account>) =
+        accounts.iter().partition(|a| a.inactive());
+    let active: Vec<Account> = active.into_iter().cloned().collect();
+    let mut out: Vec<Switch> = crate::model::merge_claude(&active, now)
+        .iter()
+        .map(|a| Switch {
+            key: a.key.clone(),
+            provider: a.provider,
+            title: a.title().to_string(),
+            on: !prefs.hidden.contains(&a.key),
+            card: None,
+        })
+        .collect();
+    for a in gone {
+        // Named only when the provider has other accounts to tell it from.
+        let several = accounts.iter().filter(|b| b.provider == a.provider).count() > 1;
+        let title = match &a.account {
+            Some(name) if several => format!("{} · {name}", a.title()),
+            _ => a.title().to_string(),
+        };
+        out.push(Switch {
+            key: a.key.clone(),
+            provider: a.provider,
+            title,
+            on: prefs.shows_inactive(&a.key, a.card_key()),
+            card: Some(a.card_key().to_string()),
+        });
+    }
+    out.sort_by(|a, b| {
+        a.title
+            .to_lowercase()
+            .cmp(&b.title.to_lowercase())
+            .then(a.key.cmp(&b.key))
+    });
+    out
 }
 
 fn status_name(st: Status, lang: Lang) -> &'static str {

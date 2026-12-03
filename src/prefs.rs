@@ -37,6 +37,8 @@ pub struct Prefs {
     pub lang: Lang,
     /// Cards the user hid from the dashboard (card keys).
     pub hidden: Vec<String>,
+    /// Accounts with no subscription that the user turned back on (account keys).
+    pub shown: Vec<String>,
 }
 
 impl Prefs {
@@ -45,6 +47,21 @@ impl Prefs {
             self.hidden.remove(i);
         } else {
             self.hidden.push(key.to_string());
+        }
+    }
+
+    /// Whether an account that hid itself is turned back on and its card is not hidden.
+    pub fn shows_inactive(&self, account: &str, card: &str) -> bool {
+        self.shown.iter().any(|k| k == account) && !self.hidden.iter().any(|k| k == card)
+    }
+
+    /// Turn an account that hid itself on or off; turning it on also brings its card back.
+    pub fn toggle_inactive(&mut self, account: &str, card: &str) {
+        let on = self.shows_inactive(account, card);
+        self.shown.retain(|k| k != account);
+        if !on {
+            self.shown.push(account.to_string());
+            self.hidden.retain(|k| k != card);
         }
     }
 }

@@ -3,7 +3,7 @@
 //! `.claude.json`, from which only the limits and the account name are taken. The sign-in itself
 //! is never read or changed here. One source per config folder (account).
 
-use super::{Fetched, Source, parse_time, read_limited};
+use super::{Fetched, INACTIVE, Source, parse_time, read_limited};
 use crate::config::Config;
 use crate::hidden::RunError;
 use crate::model::{Group, Provider, Window, email_local_part};
@@ -110,15 +110,15 @@ pub fn sources(cfg: &Config) -> Vec<Source> {
     }
 
     dirs.into_iter()
-        .enumerate()
-        .map(|(i, (dir, canon, optional))| {
+        .map(|(dir, canon, optional)| {
             // Until a read succeeds the account is unknown, so name the folder instead.
             let account = dir
                 .file_name()
                 .map(|n| format!("~/{}", n.to_string_lossy()));
+            let key = key(&dir);
             let folder = Arc::new(folder(dir, &canon, &home, env.as_deref()));
             Source {
-                key: format!("claude-{i}"),
+                key,
                 provider: Provider::Claude,
                 fetch: Arc::new(move || {
                     fetch(&folder, Utc::now, |args, timeout| {
@@ -136,8 +136,24 @@ pub fn sources(cfg: &Config) -> Vec<Source> {
         .collect()
 }
 
+/// A key that stays with the folder, whichever others are found before or after it: saved
+/// readings and the user's switches go by it.
+fn key(dir: &Path) -> String {
+    let path: PathBuf = dir.components().collect();
+    // FNV-1a: unlike the standard hasher, it gives the same value in every build.
+    let hash = path
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3)
+        });
+    format!("claude-{hash:016x}")
+}
+
 fn folder(dir: PathBuf, canon: &Path, home: &Path, env: Option<&Path>) -> Folder {
-    let same = |p: &Path| p.canonicalize().is_ok_and(|c| c == canon);
+    // Also true before the folder exists, so a first sign-in made while the app runs is read.
+    let same = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()) == canon;
     // Naming the home folder explicitly would move `.claude.json` inside it, so it stays unnamed
     // unless the user's own environment names it.
     if same(&home.join(".claude")) && !env.is_some_and(same) {
@@ -288,6 +304,8 @@ fn why_no_numbers(status: &str) -> &'static str {
         Some(true) if v.get("authMethod").and_then(Value::as_str) != Some("claude.ai") => {
             NO_SUBSCRIPTION
         }
+        // A claude.ai sign-in whose paid plan is gone reports its plan type as null.
+        Some(true) if v.get("subscriptionType").is_some_and(Value::is_null) => INACTIVE,
         // Signed in: offline or told to wait, so the next read tries again.
         _ => UNEXPECTED,
     }
@@ -423,6 +441,14 @@ mod tests {
                 NO_SUBSCRIPTION,
             ),
             (r#"{"loggedIn":true,"authMethod":"claude.ai"}"#, UNEXPECTED),
+            (
+                r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":null}"#,
+                INACTIVE,
+            ),
+            (
+                r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}"#,
+                UNEXPECTED,
+            ),
             ("not json", UNEXPECTED),
         ] {
             let (result, asked) = read(&folder, OK_RUN, status);
@@ -432,6 +458,17 @@ mod tests {
         assert!(super::super::is_transient(UNEXPECTED));
         assert!(super::super::is_transient(NO_ANSWER));
         assert!(!super::super::is_transient(SIGNED_OUT));
+        assert!(!super::super::is_transient(INACTIVE));
+    }
+
+    #[test]
+    fn a_folder_keeps_its_key() {
+        let home = Path::new("home");
+        let one = key(&home.join(".claude-one"));
+        assert_eq!(one, key(&home.join(".claude-one").join("")));
+        assert_ne!(one, key(&home.join(".claude-two")));
+        // The cache keeps only letters, digits and hyphens of a key.
+        assert!(one.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
     }
 
     #[test]
@@ -456,6 +493,12 @@ mod tests {
         std::fs::create_dir_all(&main).unwrap();
         std::fs::create_dir_all(&second).unwrap();
         let canon = |p: &Path| p.canonicalize().unwrap();
+
+        // Not there yet: still the home folder, which Claude Code uses unset.
+        let new = std::env::temp_dir().join("agent-usage-no-such-home");
+        let missing = new.join(".claude");
+        let f = folder(missing.clone(), &missing, &new, None);
+        assert_eq!(f.config_dir, None);
 
         let f = folder(main.clone(), &canon(&main), &home, None);
         assert_eq!(f.config_dir, None);

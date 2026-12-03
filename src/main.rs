@@ -104,13 +104,13 @@ impl App {
         let data = if args.demo {
             Data::Demo(demo::accounts())
         } else {
-            let sources = providers::discover(&cfg);
+            let port = cfg.share_port;
             let poller = poller::Poller::start(
-                sources,
+                move || providers::discover(&cfg),
                 Duration::from_secs(refresh_every),
                 cc.egui_ctx.clone(),
             );
-            share::start(cfg.share_port, poller.shared.clone());
+            share::start(port, poller.shared.clone());
             Data::Live(poller)
         };
         let mut prefs = Prefs::load();
@@ -123,6 +123,7 @@ impl App {
         // Screenshots show every card, whatever this machine hides.
         if args.screenshot.is_some() {
             prefs.hidden.clear();
+            prefs.shown.clear();
         }
         #[cfg(windows)]
         let tray = if args.screenshot.is_none() {
@@ -247,7 +248,7 @@ impl eframe::App for App {
             lang: self.prefs.lang,
             theme: self.prefs.theme,
             update: self.updates.state(),
-            hidden: &self.prefs.hidden,
+            prefs: &self.prefs,
             autostart: self.autostart,
         };
         let act = self.dash.title_buttons(ui, &pal, &f, bar, buttons_right);
@@ -284,6 +285,11 @@ impl eframe::App for App {
         }
         if let Some(key) = &act.toggle_card {
             self.prefs.toggle_card(key);
+            self.prefs.save();
+            ctx.request_repaint();
+        }
+        if let Some((account, card)) = &act.toggle_inactive {
+            self.prefs.toggle_inactive(account, card);
             self.prefs.save();
             ctx.request_repaint();
         }
@@ -347,12 +353,13 @@ fn run_background() {
     if cfg.share_port == 0 {
         return;
     }
+    let (port, every) = (cfg.share_port, cfg.refresh_secs.max(15));
     let poller = poller::Poller::start(
-        providers::discover(&cfg),
-        Duration::from_secs(cfg.refresh_secs.max(15)),
+        move || providers::discover(&cfg),
+        Duration::from_secs(every),
         egui::Context::default(),
     );
-    share::start(cfg.share_port, poller.shared.clone());
+    share::start(port, poller.shared.clone());
     loop {
         std::thread::park();
     }
