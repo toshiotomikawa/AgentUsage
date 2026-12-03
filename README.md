@@ -1,14 +1,14 @@
-# AGENTUSAGE
+# AgentUsage
 
 Quota left on Antigravity, Claude, Codex, Grok Build, and OpenCode Go, on one screen.
 
 <img src="docs/demo-light.png" alt="AgentUsage, light theme" width="49%"> <img src="docs/demo-dark.png" alt="AgentUsage, dark theme" width="49%">
 
-## INSTALL
+## Install
 
 Windows x64: run the `-windows-x64.exe` from [Releases](https://github.com/toshiotomikawa/AgentUsage/releases/latest). No installer, no API keys. Unsigned: verify with `SHA256SUMS.txt`. Updates from the menu.
 
-## READING IT
+## Reading it
 
 Bars show % left and time to reset. The tick is even pace.
 
@@ -17,7 +17,7 @@ Bars show % left and time to reset. The tick is even pace.
 - <img src="docs/bar-red.svg" width="48" height="8" alt=""> Under 10% left
 - <img src="docs/bar-gray.svg" width="48" height="8" alt=""> Exhausted until reset
 
-## DATA
+## Data
 
 Logins are read locally and sent only to their vendor, over HTTPS. Claude goes through the official `claude` program and its sign-in is never read.
 
@@ -29,7 +29,7 @@ Logins are read locally and sent only to their vendor, over HTTPS. Claude goes t
 | Grok Build | `%APPDATA%/Cursor/auth.json` | `api2.cursor.sh` |
 | OpenCode Go | `~/.local/share/opencode` | `opencode.ai/zen/go/v1/usage` |
 
-## CONFIG
+## Config
 
 Optional, `%APPDATA%\agent-usage\config.toml`:
 
@@ -40,12 +40,12 @@ refresh_secs = 20                             # minimum 15
 share_port = 47321                            # read-only snapshot on 127.0.0.1
 ```
 
-## BUILD
+## Build
 
 ```bash
 cargo run --release -- --demo
 ```
 
-## LICENSE
+## License
 
 MIT
