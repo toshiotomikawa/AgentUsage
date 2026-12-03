@@ -133,6 +133,11 @@ components:
     backgroundColor: "{colors.border-dark}"
   border-hover-dark:
     backgroundColor: "{colors.border-hover-dark}"
+  update-dot:
+    backgroundColor: "{colors.primary}"
+    rounded: "{rounded.bar}"
+    height: 6px
+    width: 6px
   round-button-light:
     backgroundColor: "{colors.card-light}"
     textColor: "{colors.text-light}"
@@ -213,7 +218,7 @@ AgentUsage is a custom-painted desktop dashboard built in Rust with `eframe` and
 
 Neutral surfaces separate the window background, cards, and tracks, while semantic colors encode quota state across every provider:
 
-- **On pace (`#009051`):** healthy remaining quota matching or ahead of elapsed window time, and active card switch tracks.
+- **On pace (`#009051`):** healthy remaining quota matching or ahead of elapsed window time, active card switch tracks, and the update dot.
 - **Attention (`#c69035`):** 25% or less remaining, or usage more than 15% ahead of elapsed pace. Also the 12.5px line saying a Claude account's numbers are outdated.
 - **Critical (`#770001`):** under 10% remaining.
 - **Depleted (`#8f9394`):** under 0.5% remaining until reset.
@@ -232,7 +237,7 @@ Runtime font loading reads `GoogleSans-Regular.ttf` and `GoogleSans-SemiBold.ttf
 
 ## Layout
 
-A custom 38px title bar sits above the main dashboard, with 46px-wide window controls on the right and an app logo plus 12.5px title on the left. Two 28px round buttons (refresh and menu) align above the top-right corner of the card grid with a 12px gap.
+A custom 38px title bar sits above the main dashboard, with 46px-wide window controls on the right and an app logo plus 12.5px title on the left. Two 28px round buttons (refresh and menu) align above the top-right corner of the card grid with a 12px gap. While a newer release waits, a 6px dot sits on the menu button's upper right edge, and its tooltip and accessible name say so.
 
 Cards arrange in an alphabetical row-major grid up to 1280px wide, using 1 column below 620px, 2 columns at 620px+, and 3 columns at 980px+, with a 220px minimum card width. Every card in a row shares the tallest card's height, and an incomplete final row stays left-aligned. When cards overflow vertically, density scales from `1.0` down to `0.6` in `0.05` steps, and window zoom steps down from `1.0` to `0.5` so everything fits without scrolling.
 

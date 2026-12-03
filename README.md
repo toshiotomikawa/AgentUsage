@@ -13,9 +13,10 @@ no installer, no API keys: it reads the logins your CLIs already keep. `--demo` 
 data. The exe is unsigned, so SmartScreen may warn (**More info**, **Run anyway**); check it
 against `SHA256SUMS.txt`. Other systems: build from source, untested.
 
-**Updates:** menu, **Update**. The first click checks; on Windows a second click downloads the
-new exe, verifies its SHA-256 against GitHub's digest, swaps it in and restarts (elsewhere it opens
-Releases).
+**Updates:** the app looks for a new release shortly after start and every six hours; a small dot
+on the menu button means one is waiting. Nothing installs by itself: in the menu, **Update** checks
+now, or, once a version shows there, on Windows downloads the new exe, verifies its SHA-256 against
+GitHub's digest, swaps it in and restarts (elsewhere it opens Releases).
 
 ## Reading it
 

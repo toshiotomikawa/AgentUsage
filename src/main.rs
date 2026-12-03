@@ -136,6 +136,11 @@ impl App {
         if args.tray && tray.is_some() {
             tray::start_hidden();
         }
+        let updates = update::Checker::new();
+        if !args.demo {
+            let ctx = cc.egui_ctx.clone();
+            updates.watch(move || ctx.request_repaint());
+        }
         Self {
             data,
             dash: ui::Dashboard::new(),
@@ -145,7 +150,7 @@ impl App {
             shot_taken: Arc::new(Mutex::new(false)),
             demo_since: 0.0,
             first_frame: None,
-            updates: update::Checker::new(),
+            updates,
             #[cfg(windows)]
             autostart: Some(!shooting && autostart::enabled()),
             #[cfg(windows)]

@@ -93,6 +93,10 @@ const MIN_K: f32 = 0.6;
 /// Every circle (title bar buttons, provider icon discs, status rings) is this wide.
 const CIRCLE: f32 = 28.0;
 const BTN_R: f32 = CIRCLE / 2.0;
+/// The "update available" dot on the menu button: its radius, and how far right and up of the
+/// center it sits (on the button's edge, at 45 degrees).
+const DOT_R: f32 = 3.0;
+const DOT_AT: f32 = BTN_R * std::f32::consts::FRAC_1_SQRT_2;
 /// Space between the refresh and menu buttons and the cards below them.
 const BTN_GAP: f32 = 12.0;
 /// Concentric status rings: stroke width and radii (outer hours, middle week, inner month).
@@ -227,7 +231,16 @@ impl Dashboard {
             );
         }
         let menu_clicked = resp.clicked();
-        resp.on_hover_text(lang.t("Menu", "Menu"));
+        let mut label = lang.t("Menu", "Menu");
+        if f.update.available() {
+            p.circle_filled(menu_c + vec2(DOT_AT, -DOT_AT), DOT_R, pal.ok);
+            label = lang.t(
+                "Menu \u{b7} atualiza\u{e7}\u{e3}o dispon\u{ed}vel",
+                "Menu \u{b7} update available",
+            );
+        }
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+        resp.on_hover_text(label);
         if menu_clicked {
             self.menu_open = !self.menu_open;
             self.menu_at = now;

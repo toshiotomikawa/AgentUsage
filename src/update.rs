@@ -13,6 +13,10 @@ const RELEASES: &str = "https://github.com/toshiotomikawa/AgentUsage/releases";
 const DOWNLOADS: &str = "https://github.com/toshiotomikawa/AgentUsage/releases/download/";
 /// Release builds are about 20 MB; anything far larger is not one.
 const MAX_EXE: u64 = 64 * 1024 * 1024;
+/// The first automatic check waits a moment, for a network a start at sign-in may still lack.
+const FIRST_CHECK: Duration = Duration::from_secs(30);
+/// GitHub allows 60 anonymous requests an hour; four a day stay far below that.
+const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// Passed to the new exe after an update, so it starts instead of focusing the old window.
 pub const UPDATED_ARG: &str = "--updated";
 
@@ -35,6 +39,13 @@ pub enum State {
     /// The new exe is in place: restart into it.
     Ready,
     Failed,
+}
+
+impl State {
+    /// A newer release waits for the user to install it.
+    pub fn available(&self) -> bool {
+        matches!(self, State::Available(..))
+    }
 }
 
 #[derive(Clone)]
@@ -66,6 +77,52 @@ impl Checker {
             *s = State::Checking;
         }
         self.run(latest, done);
+    }
+
+    /// Check by itself, shortly after start and then every few hours, for as long as the app
+    /// runs. Quiet: only a newer release (or its withdrawal) changes the state, and only then
+    /// does `done` run.
+    pub fn watch(&self, done: impl Fn() + Send + 'static) {
+        let checker = self.clone();
+        let waits = std::iter::once(FIRST_CHECK).chain(std::iter::repeat(CHECK_EVERY));
+        std::thread::spawn(move || checker.watch_with(waits, latest, done));
+    }
+
+    fn watch_with(
+        &self,
+        waits: impl Iterator<Item = Duration>,
+        latest: impl Fn() -> State,
+        done: impl Fn(),
+    ) {
+        for wait in waits {
+            std::thread::sleep(wait);
+            if matches!(self.state(), State::Installing | State::Ready) {
+                continue;
+            }
+            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&latest))
+                .unwrap_or(State::Failed);
+            if self.learn(found) {
+                done();
+            }
+        }
+    }
+
+    /// Take in what an automatic check found; returns whether the state changed. A failed check,
+    /// or one the user started meanwhile, changes nothing.
+    fn learn(&self, found: State) -> bool {
+        let Ok(mut s) = self.state.lock() else {
+            return false;
+        };
+        let next = match (&*s, found) {
+            (State::Checking | State::Installing | State::Ready, _) => return false,
+            (_, found @ State::Available(..)) => found,
+            // The newer release was withdrawn.
+            (State::Available(..), State::UpToDate) => State::Idle,
+            _ => return false,
+        };
+        let changed = *s != next;
+        *s = next;
+        changed
     }
 
     /// Install the available release. Without an installable exe, or if anything fails,
@@ -468,6 +525,96 @@ mod tests {
             asset.sha256
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn found(version: &str) -> State {
+        State::Available(version.into(), RELEASES.into(), None)
+    }
+
+    /// Runs one automatic check per answer; returns the state after each and how often `done` ran.
+    fn checks(checker: &Checker, answers: &[State]) -> (Vec<State>, usize) {
+        let asked = std::cell::Cell::new(0);
+        let seen = std::cell::RefCell::new(Vec::new());
+        let done = std::cell::Cell::new(0);
+        checker.watch_with(
+            // One extra wait, so the state after the last check is seen too.
+            (0..=answers.len()).map(|_| {
+                seen.borrow_mut().push(checker.state());
+                Duration::ZERO
+            }),
+            || {
+                let i = asked.replace(asked.get() + 1);
+                answers.get(i).cloned().unwrap_or(State::Failed)
+            },
+            || done.set(done.get() + 1),
+        );
+        (seen.into_inner().split_off(1), done.get())
+    }
+
+    #[test]
+    fn automatic_checks_only_change_what_the_dot_shows() {
+        let checker = Checker::new();
+        let (states, done) = checks(
+            &checker,
+            &[
+                State::UpToDate,
+                State::Failed,
+                found("9.0.0"),
+                State::Failed,
+                found("9.0.0"),
+                found("9.1.0"),
+                State::UpToDate,
+            ],
+        );
+        let dots: Vec<bool> = states.iter().map(State::available).collect();
+        assert_eq!(dots, [false, false, true, true, true, true, false]);
+        // No update and failed checks leave the menu as it was: no note appears.
+        assert_eq!(states[..2], [State::Idle, State::Idle]);
+        assert_eq!(states[6], State::Idle);
+        // Repainted only for the first find, the newer one and the withdrawal.
+        assert_eq!(done, 3);
+    }
+
+    #[test]
+    fn automatic_checks_leave_the_users_own_alone() {
+        for busy in [State::Checking, State::Installing, State::Ready] {
+            let checker = Checker::new();
+            *checker.state.lock().unwrap() = busy.clone();
+            assert!(!checker.learn(found("9.0.0")));
+            assert_eq!(checker.state(), busy);
+            assert!(!busy.available());
+        }
+        // Once installing, nothing is asked at all.
+        let checker = Checker::new();
+        *checker.state.lock().unwrap() = State::Installing;
+        checker.watch_with(
+            [Duration::ZERO].into_iter(),
+            || panic!("asked while installing"),
+            || panic!("nothing changed"),
+        );
+        assert_eq!(checker.state(), State::Installing);
+    }
+
+    #[test]
+    fn checks_early_then_every_few_hours() {
+        assert!(FIRST_CHECK <= Duration::from_secs(60));
+        assert!(CHECK_EVERY >= Duration::from_secs(60 * 60));
+        // Each wait comes before its check, and a panicking check does not end the watch.
+        let checker = Checker::new();
+        let log = std::cell::RefCell::new(String::new());
+        checker.watch_with(
+            (0..3).map(|_| {
+                log.borrow_mut().push('w');
+                Duration::ZERO
+            }),
+            || {
+                log.borrow_mut().push('c');
+                panic!("no network")
+            },
+            || panic!("a failed check is silent"),
+        );
+        assert_eq!(log.into_inner(), "wcwcwc");
+        assert_eq!(checker.state(), State::Idle);
     }
 
     #[test]
