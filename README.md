@@ -10,7 +10,12 @@ Windows x64: run the `-windows-x64.exe` from [Releases](https://github.com/toshi
 
 ## READING IT
 
-Bars show % left and time to reset. The tick is even pace. Green on pace, amber ahead of pace, wine under 10%, gray exhausted.
+Bars show % left and time to reset. The tick is even pace.
+
+- <img src="docs/bar-green.svg" width="48" height="8" alt=""> On pace
+- <img src="docs/bar-yellow.svg" width="48" height="8" alt=""> Spending fast or running low
+- <img src="docs/bar-red.svg" width="48" height="8" alt=""> Under 10% left
+- <img src="docs/bar-gray.svg" width="48" height="8" alt=""> Exhausted until reset
 
 ## DATA
 
