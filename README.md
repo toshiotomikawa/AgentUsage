@@ -1,6 +1,6 @@
 # AgentUsage
 
-Quota left on Antigravity, Claude, Codex, Grok Build, and OpenCode Go, on one screen.
+Quota left on Antigravity, Claude, Codex, Grok Build, and OpenCode Go, on one screen. Several Claude accounts show side by side.
 
 <img src="docs/demo-light.png" alt="AgentUsage, light theme" width="49%"> <img src="docs/demo-dark.png" alt="AgentUsage, dark theme" width="49%">
 
