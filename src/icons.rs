@@ -69,7 +69,7 @@ fn source(p: Provider) -> (ImageSource<'static>, bool) {
         Provider::Antigravity => (svg!("providers/antigravity.svg"), false),
         Provider::Claude => (svg!("providers/claude.svg"), false),
         Provider::Codex => (svg!("providers/openai.svg"), true),
-        // Cursor and Grok share one card; Grok's mark stands for the pair.
+        // Grok Build, formerly Cursor.
         Provider::Cursor => (svg!("providers/grok.svg"), true),
         Provider::OpenCode => (svg!("providers/opencode.svg"), true),
     }

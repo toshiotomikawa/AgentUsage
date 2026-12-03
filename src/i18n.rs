@@ -57,6 +57,7 @@ const DATA: &[(&str, &str)] = &[
     ("sem login", "not signed in"),
     ("não conectado", "not connected"),
     ("sem assinatura go", "no Go subscription"),
+    ("sem assinatura", "no subscription"),
     ("arquivo de login ilegível", "unreadable login file"),
     (
         "login expirado — abra o agente para renovar",
@@ -147,6 +148,7 @@ mod tests {
             Lang::En.data("serviço respondeu 500"),
             "service answered 500"
         );
+        assert_eq!(Lang::En.data("sem assinatura"), "no subscription");
         assert_eq!(Lang::En.data("Gemini 4 Argon"), "Gemini 4 Argon");
         assert_eq!(Lang::Pt.data("Semanal"), "Semanal");
     }

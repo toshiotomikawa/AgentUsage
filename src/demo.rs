@@ -61,7 +61,7 @@ pub fn accounts() -> Vec<Account> {
         acc(
             "cursor",
             Provider::Cursor,
-            Some("Cursor & Grok"),
+            None,
             None,
             one(vec![w("Semanal", 0.0, 2 * 1440 + 21 * 60, 10_080)]),
         ),

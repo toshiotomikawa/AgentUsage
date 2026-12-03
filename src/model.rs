@@ -18,7 +18,7 @@ impl Provider {
             Provider::Antigravity => "Antigravity",
             Provider::Claude => "Claude",
             Provider::Codex => "Codex",
-            Provider::Cursor => "Cursor",
+            Provider::Cursor => "Grok Build",
             Provider::OpenCode => "OpenCode Go",
         }
     }
@@ -130,7 +130,7 @@ pub struct Account {
     /// Stable key for animation ids.
     pub key: String,
     pub provider: Provider,
-    /// Card title override (e.g. "Cursor & Grok").
+    /// Card title override.
     pub title: Option<String>,
     /// Email local part; shown only when the provider has more than one account.
     pub account: Option<String>,

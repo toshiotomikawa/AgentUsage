@@ -1,7 +1,7 @@
 # AgentUsage
 
 Desktop dashboard, in Rust, for the quota left on Antigravity, Claude (several accounts), Codex,
-Cursor & Grok and OpenCode Go.
+Grok Build and OpenCode Go.
 
 <img src="docs/demo-light.png" alt="AgentUsage, light theme" width="49%"> <img src="docs/demo-dark.png" alt="AgentUsage, dark theme" width="49%">
 
@@ -44,7 +44,7 @@ The other logins are read locally and sent only to that vendor, over HTTPS, with
 | --- | --- | --- |
 | Claude | `claude` session (`~/.claude` and `~/.claude-*`) | `claude -p /usage` (no tokens spent) |
 | Codex | `~/.codex/auth.json` | `chatgpt.com/backend-api/wham/usage` |
-| Cursor & Grok | `%APPDATA%/Cursor/auth.json` | `api2.cursor.sh` (DashboardService) |
+| Grok Build | `%APPDATA%/Cursor/auth.json` | `api2.cursor.sh` (DashboardService) |
 | OpenCode Go | `~/.local/share/opencode` | `opencode.ai/zen/go/v1/usage` |
 | Antigravity | `agy` session | `agy -p /usage --output-format json` (no tokens spent) |
 
