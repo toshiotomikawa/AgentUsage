@@ -8,7 +8,7 @@ Quota left on Antigravity, Claude, Codex, Grok Build, and OpenCode Go, on one sc
 
 Windows x64: run the `-windows-x64.exe` from [Releases](https://github.com/toshiotomikawa/AgentUsage/releases/latest). No installer, no API keys. Unsigned: verify with `SHA256SUMS.txt`. Updates from the menu.
 
-## Reading it
+## Colors
 
 Bars show % left and time to reset. The tick is even pace.
 
