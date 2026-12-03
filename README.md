@@ -32,7 +32,7 @@ GitHub's digest, swaps it in and restarts (elsewhere it opens Releases).
   again; turned on from the menu meanwhile, it shows "No data" and the reason. Claude numbers that
   keep failing to refresh give way to the reason after 5 hours.
 - A Claude account signed in while the app runs appears by itself.
-- Windows tray: closing keeps it running; click the icon to show or hide; its menu has Open and End.
+- Windows tray: closing keeps it running; click the icon to show or hide; its menu has Open and Exit.
 - Title-bar menu: language (PT-BR, EN-US), theme, visible cards, GitHub, Update, and (Windows) Start with Windows, off by default, which opens it in the tray at sign-in. Saved.
 
 ## Data

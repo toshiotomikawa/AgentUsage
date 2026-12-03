@@ -34,7 +34,7 @@ pub struct TrayMenu {
 impl TrayMenu {
     pub fn relabel(&self, lang: crate::i18n::Lang) {
         self.open.set_text(lang.t("Abrir", "Open"));
-        self.end.set_text(lang.t("Encerrar", "End"));
+        self.end.set_text(lang.t("Sair", "Exit"));
     }
 }
 
