@@ -510,4 +510,67 @@ mod tests {
         apply(&mut s, &src, ok());
         assert_eq!(s.accounts.len(), 1);
     }
+
+    /// Runs the real polling loop: a hidden account must still be read, by the timer and by a
+    /// manual refresh, and return with the first good reading.
+    #[test]
+    fn a_hidden_account_is_still_read_and_returns() {
+        let wait_for = |done: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < end, "timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let refused = [
+            (false, crate::providers::INACTIVE),
+            (true, "login expirado — entre de novo no Claude Code"),
+        ];
+        for (optional, why) in refused {
+            for manual in [false, true] {
+                let answer = Arc::new(Mutex::new(Err(why.to_string())));
+                let reads = Arc::new(Mutex::new(0));
+                let mut src = source(optional);
+                src.fetch = Arc::new({
+                    let (answer, reads) = (answer.clone(), reads.clone());
+                    move || {
+                        *reads.lock().unwrap() += 1;
+                        answer.lock().unwrap().clone().and_then(|()| ok())
+                    }
+                });
+                // By hand, only the refresh button can beat the interval and the timer.
+                let hour = Duration::from_secs(3600);
+                src.min_interval = manual.then_some(hour.as_secs());
+                let every = if manual {
+                    hour
+                } else {
+                    Duration::from_millis(10)
+                };
+                let poller = Poller::start(vec![src], every, eframe::egui::Context::default());
+                let shown = || poller.shared.lock().unwrap().accounts.len();
+                let idle = || poller.shared.lock().unwrap().in_flight == 0;
+                let read_again = || {
+                    let before = *reads.lock().unwrap();
+                    wait_for(&|| {
+                        if manual {
+                            poller.refresh();
+                        }
+                        *reads.lock().unwrap() > before + 1 && idle()
+                    });
+                };
+
+                wait_for(&|| shown() == 0);
+                // A rate limit while hidden changes nothing and does not end the retries.
+                *answer.lock().unwrap() = Err(crate::providers::status_error(429));
+                read_again();
+                assert_eq!(shown(), 0);
+
+                *answer.lock().unwrap() = Ok(());
+                if manual {
+                    poller.refresh();
+                }
+                wait_for(&|| shown() == 1);
+            }
+        }
+    }
 }
