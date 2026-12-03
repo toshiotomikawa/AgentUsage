@@ -65,7 +65,7 @@ pub fn title_bar(
         Align2::LEFT_CENTER,
         VERSION_PART,
         font,
-        pal.muted,
+        if focused { pal.muted } else { pal.faint },
     );
 
     // Window buttons, right to left: close, maximize/restore, minimize.

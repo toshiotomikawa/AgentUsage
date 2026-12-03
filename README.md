@@ -43,7 +43,7 @@ share_port = 47321                            # read-only snapshot on 127.0.0.1
 ## Build
 
 ```bash
-cargo run --release -- --demo
+cargo run --release   # add -- --demo for sample data
 ```
 
 ## License
