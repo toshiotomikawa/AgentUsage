@@ -40,6 +40,8 @@ refresh_secs = 20                             # minimum 15
 share_port = 47321                            # read-only snapshot on 127.0.0.1
 ```
 
+Menu > **Usage log** (off by default) appends each change in a window to `%LOCALAPPDATA%\agent-usage\usage-log.jsonl`.
+
 ## Build
 
 ```bash
