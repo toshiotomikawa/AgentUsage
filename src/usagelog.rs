@@ -32,7 +32,8 @@ fn dir() -> Option<PathBuf> {
 
 /// Log a fresh reading, if the user turned the log on.
 pub fn record(provider: Provider, account: Option<&str>, f: &Fetched) {
-    if !crate::prefs::Prefs::load().log_usage {
+    // Tests run real fetches; they must never touch the user's own log.
+    if cfg!(test) || !crate::prefs::Prefs::load().log_usage {
         return;
     }
     if let Some(d) = dir() {
@@ -52,6 +53,8 @@ fn write(
     static LOCK: Mutex<()> = Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::fs::create_dir_all(dir)?;
+    // The window and the background copy may both be writing: one at a time across processes.
+    let _file_lock = FileLock::take(&dir.join("usage-log.lock"))?;
     let state_path = dir.join("usage-log-state.json");
     let mut state: BTreeMap<String, Last> = crate::providers::read_small(&state_path)
         .and_then(|t| serde_json::from_str(&t).ok())
@@ -100,13 +103,55 @@ fn write(
         .append(true)
         .open(dir.join("usage-log.jsonl"))?
         .write_all(lines.as_bytes())?;
-    let tmp = dir.join("usage-log-state.json.tmp");
+    let tmp = dir.join(format!("usage-log-state.{}.tmp", std::process::id()));
     std::fs::write(&tmp, serde_json::to_vec(&state).unwrap_or_default())?;
     std::fs::rename(&tmp, &state_path)?;
     Ok(n)
 }
 
+/// A lock file held while writing; one left by a copy that died is taken over after a while.
+struct FileLock(PathBuf);
+
+impl FileLock {
+    fn take(p: &Path) -> std::io::Result<Self> {
+        for _ in 0..40 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(p)
+            {
+                Ok(_) => return Ok(Self(p.to_path_buf())),
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+                Err(_) => {}
+            }
+            let stale = std::fs::metadata(p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|a| a.as_secs() >= 10);
+            if stale {
+                let _ = std::fs::remove_file(p);
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        Err(std::io::ErrorKind::WouldBlock.into())
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Full window: its reset time only slides with the clock until it is used, so it says nothing.
+const FULL: i32 = 995;
+
 fn same(a: &Last, b: &Last) -> bool {
+    if a.left >= FULL && b.left >= FULL {
+        return true;
+    }
     let resets = match (a.resets_at, b.resets_at) {
         (Some(x), Some(y)) => (x - y).abs() < RESET_SLACK_SECS,
         (x, y) => x == y,
@@ -199,6 +244,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(n, 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_idle_window_is_written_once() {
+        let d = temp("idle");
+        let now = Utc::now();
+        assert_eq!(
+            write(
+                &d,
+                Provider::Claude,
+                None,
+                &reading(1.0, now + D::hours(5)),
+                now
+            )
+            .unwrap(),
+            2
+        );
+        // Untouched, its reset keeps sliding with the clock: no new 5-hour line (the weekly
+        // window's reset moves with it in this fixture, so that one is written).
+        let later = now + D::hours(1);
+        write(
+            &d,
+            Provider::Claude,
+            None,
+            &reading(1.0, later + D::hours(5)),
+            later,
+        )
+        .unwrap();
+        let five = lines(&d)
+            .iter()
+            .filter(|l| l["window"] == "5 hours")
+            .count();
+        assert_eq!(five, 1);
+        assert!(!d.join("usage-log.lock").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

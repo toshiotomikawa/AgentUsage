@@ -1492,7 +1492,6 @@ fn switch(p: &Painter, pal: &Palette, c: Pos2, on: f32, shown: f32) {
     );
 }
 
-/// A power symbol: start with Windows.
 /// Three ruled lines, a log's page.
 fn log_icon(p: &Painter, c: Pos2, color: Color32) {
     let s = Stroke::new(1.5, color);
@@ -1501,6 +1500,7 @@ fn log_icon(p: &Painter, c: Pos2, color: Color32) {
     }
 }
 
+/// A power symbol: start with Windows.
 fn power_icon(p: &Painter, c: Pos2, color: Color32) {
     let s = Stroke::new(1.5, color);
     let r = 6.0;
