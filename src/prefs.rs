@@ -39,6 +39,8 @@ pub struct Prefs {
     pub hidden: Vec<String>,
     /// Accounts with no subscription that the user turned back on (account keys).
     pub shown: Vec<String>,
+    /// Keep a local log of readings (see `usagelog`); off unless the user turns it on.
+    pub log_usage: bool,
 }
 
 impl Prefs {

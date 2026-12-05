@@ -43,6 +43,8 @@ pub struct Actions {
     pub toggle_inactive: Option<(String, String)>,
     /// Turn starting with Windows on or off.
     pub toggle_autostart: bool,
+    /// Turn the local usage log on or off.
+    pub toggle_log: bool,
 }
 
 pub struct Dashboard {
@@ -263,6 +265,7 @@ impl Dashboard {
         let items: Vec<Item> = [Item::Lang, Item::Theme, Item::GitHub, Item::Update]
             .into_iter()
             .chain(f.autostart.map(|_| Item::Startup))
+            .chain([Item::Log])
             .collect();
         let items_h = ITEM_H * items.len() as f32;
         let menu_rect = Rect::from_min_size(
@@ -343,6 +346,7 @@ impl Dashboard {
                             ),
                             Item::Update => update_icon(&p, ic, ink),
                             Item::Startup => power_icon(&p, ic, ink),
+                            Item::Log => log_icon(&p, ic, ink),
                         }
                         let word = match item {
                             Item::Lang => lang.t("IDIOMA", "LANGUAGE"),
@@ -350,6 +354,7 @@ impl Dashboard {
                             Item::GitHub => "GITHUB",
                             Item::Update => lang.t("ATUALIZAR", "UPDATE"),
                             Item::Startup => lang.t("INICIAR COM O WINDOWS", "START WITH WINDOWS"),
+                            Item::Log => lang.t("REGISTRO DE USO", "USAGE LOG"),
                         };
                         p.text(
                             pos2(r.left() + 40.0, r.center().y + 0.5),
@@ -391,6 +396,14 @@ impl Dashboard {
                             let on = ui.ctx().animate_bool_with_time(
                                 ui.scope_id().with("autostart-on"),
                                 on,
+                                0.2,
+                            );
+                            switch(&p, pal, pos2(r.right() - 22.0, r.center().y), on, shown);
+                        }
+                        if item == Item::Log {
+                            let on = ui.ctx().animate_bool_with_time(
+                                ui.scope_id().with("log-on"),
+                                f.prefs.log_usage,
                                 0.2,
                             );
                             switch(&p, pal, pos2(r.right() - 22.0, r.center().y), on, shown);
@@ -486,6 +499,7 @@ impl Dashboard {
                 Some(Item::Lang) => act.toggle_lang = true,
                 Some(Item::Theme) => act.cycle_theme = true,
                 Some(Item::Startup) => act.toggle_autostart = true,
+                Some(Item::Log) => act.toggle_log = true,
                 Some(Item::GitHub) => {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(icons::REPO_URL));
                     self.close_menu(now);
@@ -1058,13 +1072,14 @@ impl Dashboard {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Item {
     Lang,
     Theme,
     GitHub,
     Update,
     Startup,
+    Log,
 }
 
 fn resp_rect(c: Pos2) -> Rect {
@@ -1475,6 +1490,14 @@ fn switch(p: &Painter, pal: &Palette, c: Pos2, on: f32, shown: f32) {
         5.0,
         lerp_color(pal.faint, Color32::WHITE, on).gamma_multiply(shown),
     );
+}
+
+/// Three ruled lines, a log's page.
+fn log_icon(p: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.5, color);
+    for dy in [-5.0, 0.0, 5.0] {
+        p.line_segment([c + vec2(-6.0, dy), c + vec2(6.0, dy)], s);
+    }
 }
 
 /// A power symbol: start with Windows.

@@ -324,6 +324,10 @@ fn spawn_fetch(src: Source, shared: Arc<Mutex<Shared>>, ctx: eframe::egui::Conte
                 let result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (src.fetch)()))
                         .unwrap_or_else(|_| Err("resposta inesperada".into()));
+                if let Ok(f) = &result {
+                    let account = f.account.as_deref().or(src.account.as_deref());
+                    crate::usagelog::record(src.provider, account, f);
+                }
                 if src.remember {
                     match &result {
                         Ok(f) => crate::cache::save(&src.key, &f.groups, f.account.as_deref()),

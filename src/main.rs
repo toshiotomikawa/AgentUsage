@@ -20,6 +20,7 @@ mod theme;
 mod tray;
 mod ui;
 mod update;
+mod usagelog;
 
 use chrono::Utc;
 use eframe::egui::{self, Rect, pos2};
@@ -124,6 +125,7 @@ impl App {
         if args.screenshot.is_some() {
             prefs.hidden.clear();
             prefs.shown.clear();
+            prefs.log_usage = false;
         }
         #[cfg(windows)]
         let tray = if args.screenshot.is_none() {
@@ -281,6 +283,11 @@ impl eframe::App for App {
             && autostart::set(!on)
         {
             self.autostart = Some(autostart::enabled());
+            ctx.request_repaint();
+        }
+        if act.toggle_log {
+            self.prefs.log_usage = !self.prefs.log_usage;
+            self.prefs.save();
             ctx.request_repaint();
         }
         if let Some(key) = &act.toggle_card {
