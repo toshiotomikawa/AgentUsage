@@ -73,6 +73,10 @@ const DATA: &[(&str, &str)] = &[
         "limite de consultas — tentando de novo em breve",
         "rate-limited — retrying soon",
     ),
+    (
+        "claude não atualizou os números — tentando de novo",
+        "claude did not refresh the numbers — retrying",
+    ),
 ];
 
 impl Lang {
@@ -141,6 +145,10 @@ mod tests {
         assert_eq!(
             Lang::En.data("login expirado — entre de novo no Claude Code"),
             "login expired — sign in to Claude Code again"
+        );
+        assert_eq!(
+            Lang::En.data("claude não atualizou os números — tentando de novo"),
+            "claude did not refresh the numbers — retrying"
         );
         assert_eq!(
             Lang::En.data("sem login — entre no agy"),

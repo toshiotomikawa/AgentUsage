@@ -53,6 +53,10 @@ const SIGNED_OUT: &str = "login expirado — entre de novo no Claude Code";
 const NO_SUBSCRIPTION: &str = "sem login por assinatura";
 const SPENT: &str = "claude chamou o modelo — leitura parada";
 const UNEXPECTED: &str = "resposta inesperada";
+/// Signed in with a paid plan, but this run stored no fresh numbers: Claude Code's own usage
+/// lookup was refused (HTTP 429 for the account's token, logged as `fetchUtilization: 429`),
+/// failed or timed out, and it keeps the last numbers it got. Chat keeps working meanwhile.
+pub(super) const NO_FRESH: &str = "claude não atualizou os números — tentando de novo";
 
 /// Runs share one turn, so accounts never add their memory peaks together.
 static TURN: Mutex<()> = Mutex::new(());
@@ -306,8 +310,10 @@ fn why_no_numbers(status: &str) -> &'static str {
         }
         // A claude.ai sign-in whose paid plan is gone reports its plan type as null.
         Some(true) if v.get("subscriptionType").is_some_and(Value::is_null) => INACTIVE,
-        // Signed in: offline or told to wait, so the next read tries again.
-        _ => UNEXPECTED,
+        // Signed in with a plan: the program could not fetch numbers (told to wait, offline), so
+        // the next read tries again.
+        Some(true) => NO_FRESH,
+        None => UNEXPECTED,
     }
 }
 
@@ -440,14 +446,14 @@ mod tests {
                 r#"{"loggedIn":true,"authMethod":"api_key"}"#,
                 NO_SUBSCRIPTION,
             ),
-            (r#"{"loggedIn":true,"authMethod":"claude.ai"}"#, UNEXPECTED),
+            (r#"{"loggedIn":true,"authMethod":"claude.ai"}"#, NO_FRESH),
             (
                 r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":null}"#,
                 INACTIVE,
             ),
             (
                 r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}"#,
-                UNEXPECTED,
+                NO_FRESH,
             ),
             ("not json", UNEXPECTED),
         ] {
@@ -457,8 +463,38 @@ mod tests {
         }
         assert!(super::super::is_transient(UNEXPECTED));
         assert!(super::super::is_transient(NO_ANSWER));
+        assert!(super::super::is_transient(NO_FRESH));
         assert!(!super::super::is_transient(SIGNED_OUT));
         assert!(!super::super::is_transient(INACTIVE));
+    }
+
+    /// 06/12/2026, Claude Code 2.1.337, a Pro account whose chat worked: `/usage` ran locally
+    /// (`num_turns` 0) but the usage lookup got 429, so `.claude.json` kept a reading hours old
+    /// beside a good sign-in. Shapes as captured, identifiers made up.
+    #[test]
+    fn a_refused_usage_lookup_is_not_an_unexpected_answer() {
+        let now = Utc::now();
+        let mut stale = state(now - chrono::Duration::hours(6));
+        stale["cachedUsageUtilization"]["utilization"]["five_hour"] = json!({
+            "utilization": 4, "utilization_precise": 3.5,
+            "resets_at": "2026-12-06T13:29:59.663801+00:00",
+            "limit_dollars": null, "used_dollars": null, "remaining_dollars": null,
+            "locked_reason": null
+        });
+        stale["oauthAccount"]["billingType"] = json!("stripe_subscription");
+        let status = json!({
+            "loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty",
+            "email": "ana@example.com", "subscriptionType": "pro", "planTier": "pro",
+            "storedClaudeAiLogin": true
+        })
+        .to_string();
+        let folder = folder_with("refused", Some(&stale));
+        let (result, asked) = read(&folder, OK_RUN, &status);
+        assert_eq!(result.err().as_deref(), Some(NO_FRESH));
+        assert_eq!(asked, ["-p", "auth"]);
+        // A later read tries again: nothing stopped this folder.
+        assert!(!folder.stopped.load(Ordering::Acquire));
+        let _ = std::fs::remove_file(&folder.state);
     }
 
     #[test]

@@ -106,6 +106,7 @@ pub(crate) fn is_transient(err: &str) -> bool {
         || err == "sem conexão"
         || err == "resposta inesperada"
         || err == claude::NO_ANSWER
+        || err == claude::NO_FRESH
         || err.starts_with("serviço respondeu 5")
 }
 
