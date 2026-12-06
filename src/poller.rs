@@ -92,6 +92,10 @@ fn run(
     let mut manual = false;
     loop {
         add_new(&mut sources, discover(), &shared);
+        if manual {
+            // The Refresh button also beats a backoff.
+            crate::providers::lift_pauses();
+        }
         {
             let mut s = shared.lock().unwrap();
             s.last_refresh = Some(Utc::now());

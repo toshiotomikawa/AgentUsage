@@ -100,12 +100,18 @@ fn read_limited(path: &Path, max: u64) -> Option<String> {
 /// turns it back on from the menu.
 pub(crate) const INACTIVE: &str = "assinatura inativa";
 
+/// Lets the next read of every Claude account through its backoff (a manual refresh).
+pub(crate) fn lift_pauses() {
+    claude::lift_pauses();
+}
+
 /// A failure that says nothing about whether the account exists (rate limit, network, server).
 pub(crate) fn is_transient(err: &str) -> bool {
     err == status_error(429)
         || err == "sem conexão"
         || err == "resposta inesperada"
         || err == claude::NO_ANSWER
+        || err == claude::NO_FRESH
         || err.starts_with("serviço respondeu 5")
 }
 

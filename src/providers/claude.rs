@@ -11,8 +11,8 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 /// Seconds between reads: each one starts a process of about 300 MB.
@@ -53,6 +53,51 @@ const SIGNED_OUT: &str = "login expirado — entre de novo no Claude Code";
 const NO_SUBSCRIPTION: &str = "sem login por assinatura";
 const SPENT: &str = "claude chamou o modelo — leitura parada";
 const UNEXPECTED: &str = "resposta inesperada";
+/// Signed in with a paid plan, and `.claude.json` is sound, but this run stored no fresh numbers
+/// for the account: Claude Code's own usage lookup was refused (HTTP 429 for the account's token,
+/// logged as `fetchUtilization: 429`), failed or timed out, and it keeps the last numbers it got.
+/// Chat keeps working meanwhile. A file that cannot be read, or fresh numbers in a shape this
+/// app does not know, stay "unexpected answer".
+pub(super) const NO_FRESH: &str = "sem dados novos";
+
+/// Longest wait between reads of an account that keeps getting no fresh numbers.
+const MAX_PAUSE: Duration = Duration::from_secs(30 * 60);
+
+/// Bumped by a manual refresh: pauses set before it no longer count.
+static LIFTED: AtomicU64 = AtomicU64::new(0);
+
+/// Lets the next read of every account through, whatever its pause (the Refresh button).
+pub fn lift_pauses() {
+    LIFTED.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Wait before reading again an account whose last reads left no fresh numbers. Each one costs a
+/// ~300 MB process and rotates one of Claude Code's `.claude.json` backups, and the refusal is
+/// the vendor's to lift. Doubles from twice the usual interval up to `MAX_PAUSE`; any other
+/// outcome clears it.
+#[derive(Default)]
+struct Pause {
+    until: Option<DateTime<Utc>>,
+    wait: Duration,
+    lifted: u64,
+}
+
+impl Pause {
+    fn active(&self, now: DateTime<Utc>, lifted: u64) -> bool {
+        self.lifted == lifted && self.until.is_some_and(|t| now < t)
+    }
+
+    fn extend(&mut self, now: DateTime<Utc>, lifted: u64) {
+        if self.lifted != lifted {
+            *self = Pause::default();
+        }
+        self.wait = (self.wait * 2)
+            .max(Duration::from_secs(2 * MIN_INTERVAL_SECS))
+            .min(MAX_PAUSE);
+        self.until = chrono::Duration::from_std(self.wait).ok().map(|w| now + w);
+        self.lifted = lifted;
+    }
+}
 
 /// Runs share one turn, so accounts never add their memory peaks together.
 static TURN: Mutex<()> = Mutex::new(());
@@ -65,6 +110,14 @@ struct Folder {
     state: PathBuf,
     /// Set if a run ever reached the model: no further runs, so no quota is spent again.
     stopped: AtomicBool,
+    /// Backoff while reads leave no fresh numbers.
+    pause: Mutex<Pause>,
+}
+
+impl Folder {
+    fn backoff(&self) -> MutexGuard<'_, Pause> {
+        self.pause.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 pub fn sources(cfg: &Config) -> Vec<Source> {
@@ -161,12 +214,14 @@ fn folder(dir: PathBuf, canon: &Path, home: &Path, env: Option<&Path>) -> Folder
             config_dir: None,
             state: home.join(".claude.json"),
             stopped: AtomicBool::new(false),
+            pause: Mutex::default(),
         }
     } else {
         Folder {
             state: dir.join(".claude.json"),
             config_dir: Some(dir),
             stopped: AtomicBool::new(false),
+            pause: Mutex::default(),
         }
     }
 }
@@ -231,6 +286,10 @@ fn fetch(
     if folder.stopped.load(Ordering::Acquire) {
         return Err(SPENT.into());
     }
+    let lifted = LIFTED.load(Ordering::Acquire);
+    if folder.backoff().active(now(), lifted) {
+        return Err(NO_FRESH.into());
+    }
     let out = run(&USAGE_ARGS, USAGE_TIMEOUT).map_err(run_error)?;
     let answer: Value = serde_json::from_str(out.trim()).map_err(|_| UNEXPECTED.to_string())?;
     // `/usage` is answered locally. A version that sent it to the model instead would spend quota
@@ -241,12 +300,57 @@ fn fetch(
     }
     let state = read_limited(&folder.state, MAX_STATE_FILE)
         .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    if let Some(reading) = state.and_then(|s| parse(&s, now())) {
+    let at = now();
+    if let Some(reading) = state.as_ref().and_then(|s| parse(s, at)) {
+        *folder.backoff() = Pause::default();
         return Ok(reading);
     }
     // No fresh numbers: ask the program whether the folder is still signed in.
     let status = run(&STATUS_ARGS, STATUS_TIMEOUT).map_err(run_error)?;
-    Err(why_no_numbers(&status).into())
+    let why = why_no_numbers(&status, gap(state.as_ref(), at));
+    let mut pause = folder.backoff();
+    if why == NO_FRESH {
+        pause.extend(at, lifted);
+    } else {
+        *pause = Pause::default();
+    }
+    Err(why.into())
+}
+
+/// What `parse` found missing in the stored state.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Gap {
+    /// A sound file with no reading of this account from the last two minutes: the lookup was
+    /// refused or failed.
+    Stale,
+    /// Anything else: an unreadable, oversized or invalid file, no account in it, or fresh
+    /// numbers of this account that hold no window this app knows.
+    Odd,
+}
+
+fn gap(state: Option<&Value>, now: DateTime<Utc>) -> Gap {
+    let account = state
+        .and_then(|s| s.pointer("/oauthAccount/accountUuid"))
+        .and_then(Value::as_str);
+    let (Some(state), Some(account)) = (state, account) else {
+        return Gap::Odd;
+    };
+    let Some(cache) = state.get("cachedUsageUtilization") else {
+        return Gap::Stale;
+    };
+    // Another account's reading: this one's lookup has not landed yet.
+    if cache.get("accountUuid").and_then(Value::as_str) != Some(account) {
+        return Gap::Stale;
+    }
+    let Some(fetched) = cache.get("fetchedAtMs").and_then(Value::as_i64) else {
+        return Gap::Odd;
+    };
+    let age = now.timestamp_millis() - fetched;
+    if (-MAX_AGE_SECS * 1000..=MAX_AGE_SECS * 1000).contains(&age) {
+        Gap::Odd
+    } else {
+        Gap::Stale
+    }
 }
 
 /// The limits stored by the run just made, if they are fresh and belong to the signed-in account.
@@ -295,7 +399,7 @@ fn parse(state: &Value, now: DateTime<Utc>) -> Option<Fetched> {
 }
 
 /// Reason shown when a run left no fresh numbers, from `claude auth status --json`.
-fn why_no_numbers(status: &str) -> &'static str {
+fn why_no_numbers(status: &str, gap: Gap) -> &'static str {
     let Ok(v) = serde_json::from_str::<Value>(status.trim()) else {
         return UNEXPECTED;
     };
@@ -306,7 +410,9 @@ fn why_no_numbers(status: &str) -> &'static str {
         }
         // A claude.ai sign-in whose paid plan is gone reports its plan type as null.
         Some(true) if v.get("subscriptionType").is_some_and(Value::is_null) => INACTIVE,
-        // Signed in: offline or told to wait, so the next read tries again.
+        // Signed in with a plan: either the program could not fetch numbers (told to wait,
+        // offline) or something is off; both are tried again.
+        Some(true) if gap == Gap::Stale => NO_FRESH,
         _ => UNEXPECTED,
     }
 }
@@ -347,16 +453,30 @@ mod tests {
             config_dir: None,
             state: path,
             stopped: AtomicBool::new(false),
+            pause: Mutex::default(),
         }
     }
 
     /// Runs `fetch` with canned answers and returns the commands it asked for.
     fn read(folder: &Folder, usage: &str, status: &str) -> (Result<Fetched, String>, Vec<String>) {
+        read_at(folder, usage, status, Utc::now())
+    }
+
+    fn read_at(
+        folder: &Folder,
+        usage: &str,
+        status: &str,
+        at: DateTime<Utc>,
+    ) -> (Result<Fetched, String>, Vec<String>) {
         let asked = RefCell::new(Vec::new());
-        let result = fetch(folder, Utc::now, |args, _| {
-            asked.borrow_mut().push(args[0].to_string());
-            Ok(if args[0] == "-p" { usage } else { status }.to_string())
-        });
+        let result = fetch(
+            folder,
+            || at,
+            |args, _| {
+                asked.borrow_mut().push(args[0].to_string());
+                Ok(if args[0] == "-p" { usage } else { status }.to_string())
+            },
+        );
         (result, asked.into_inner())
     }
 
@@ -457,8 +577,116 @@ mod tests {
         }
         assert!(super::super::is_transient(UNEXPECTED));
         assert!(super::super::is_transient(NO_ANSWER));
+        assert!(super::super::is_transient(NO_FRESH));
         assert!(!super::super::is_transient(SIGNED_OUT));
         assert!(!super::super::is_transient(INACTIVE));
+    }
+
+    /// 06/12/2026, Claude Code 2.1.337, a Pro account whose chat worked: `/usage` ran locally
+    /// (`num_turns` 0) but the usage lookup got 429, so `.claude.json` kept a reading hours old
+    /// beside a good sign-in. Shapes as captured, identifiers made up.
+    #[test]
+    fn a_refused_usage_lookup_is_not_an_unexpected_answer() {
+        let now = Utc::now();
+        let mut stale = state(now - chrono::Duration::hours(6));
+        stale["cachedUsageUtilization"]["utilization"]["five_hour"] = json!({
+            "utilization": 4, "utilization_precise": 3.5,
+            "resets_at": "2026-12-06T13:29:59.663801+00:00",
+            "limit_dollars": null, "used_dollars": null, "remaining_dollars": null,
+            "locked_reason": null
+        });
+        stale["oauthAccount"]["billingType"] = json!("stripe_subscription");
+        let status = json!({
+            "loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty",
+            "email": "ana@example.com", "subscriptionType": "pro", "planTier": "pro",
+            "storedClaudeAiLogin": true
+        })
+        .to_string();
+        let folder = folder_with("refused", Some(&stale));
+        let (result, asked) = read(&folder, OK_RUN, &status);
+        assert_eq!(result.err().as_deref(), Some(NO_FRESH));
+        assert_eq!(asked, ["-p", "auth"]);
+        // A later read tries again: nothing stopped this folder.
+        assert!(!folder.stopped.load(Ordering::Acquire));
+        let _ = std::fs::remove_file(&folder.state);
+    }
+
+    const PRO: &str = r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"pro"}"#;
+
+    /// Fresh numbers of the right account that this app cannot read, a file that cannot be parsed,
+    /// and no account in it are not a refused lookup: they stay "unexpected answer".
+    #[test]
+    fn odd_state_is_not_blamed_on_a_refused_lookup() {
+        let now = Utc::now();
+        let mut no_windows = state(now);
+        no_windows["cachedUsageUtilization"]["utilization"] = json!({"limits": []});
+        let mut no_account = state(now);
+        no_account.as_object_mut().unwrap().remove("oauthAccount");
+        for (name, odd) in [("windows", no_windows), ("account", no_account)] {
+            let folder = folder_with(name, Some(&odd));
+            let (result, _) = read(&folder, OK_RUN, PRO);
+            assert_eq!(result.err().as_deref(), Some(UNEXPECTED), "{name}");
+            let _ = std::fs::remove_file(&folder.state);
+        }
+        let folder = folder_with("corrupt", None);
+        std::fs::write(&folder.state, "{ not json").unwrap();
+        assert_eq!(
+            read(&folder, OK_RUN, PRO).0.err().as_deref(),
+            Some(UNEXPECTED)
+        );
+        // An odd state does not start a backoff.
+        assert_eq!(read(&folder, OK_RUN, PRO).1, ["-p", "auth"]);
+        let _ = std::fs::remove_file(&folder.state);
+    }
+
+    /// No reading yet, or one of another account, is a lookup that has not landed.
+    #[test]
+    fn missing_or_foreign_numbers_are_no_fresh_data() {
+        let now = Utc::now();
+        let mut none = state(now);
+        none.as_object_mut()
+            .unwrap()
+            .remove("cachedUsageUtilization");
+        let mut foreign = state(now);
+        foreign["cachedUsageUtilization"]["accountUuid"] = json!("u2");
+        for (name, gap) in [("none", none), ("foreign", foreign)] {
+            let folder = folder_with(name, Some(&gap));
+            assert_eq!(
+                read(&folder, OK_RUN, PRO).0.err().as_deref(),
+                Some(NO_FRESH)
+            );
+            let _ = std::fs::remove_file(&folder.state);
+        }
+    }
+
+    /// One test, because a manual refresh bumps a counter all folders share.
+    #[test]
+    fn reads_back_off_while_there_are_no_fresh_numbers_until_refreshed_by_hand() {
+        let t0 = Utc::now();
+        let min = |m: i64| t0 + chrono::Duration::minutes(m);
+        let folder = folder_with("backoff", Some(&state(t0 - chrono::Duration::hours(6))));
+        let ask = |at| read_at(&folder, OK_RUN, PRO, at);
+        let refused = |(r, asked): (Result<Fetched, String>, Vec<String>), n: usize| {
+            assert_eq!(r.err().as_deref(), Some(NO_FRESH));
+            assert_eq!(asked.len(), n);
+        };
+        refused(ask(t0), 2);
+        // First wait is twice the usual interval, no process in between.
+        refused(ask(min(12)), 0);
+        refused(ask(min(23)), 0);
+        refused(ask(min(25)), 2);
+        // Then the cap.
+        refused(ask(min(54)), 0);
+        refused(ask(min(56)), 2);
+        // The Refresh button lets the next read through.
+        refused(ask(min(60)), 0);
+        lift_pauses();
+        refused(ask(min(61)), 2);
+        // Numbers come back: the backoff is gone.
+        std::fs::write(&folder.state, state(min(90)).to_string()).unwrap();
+        assert!(ask(min(90)).0.is_ok());
+        assert_eq!(ask(min(91)).1, ["-p"]);
+        let _ = std::fs::remove_file(&folder.state);
     }
 
     #[test]
