@@ -45,6 +45,8 @@ pub struct Actions {
     pub toggle_autostart: bool,
     /// Turn the local usage log on or off.
     pub toggle_log: bool,
+    /// Move to the next refresh interval.
+    pub cycle_refresh: bool,
 }
 
 pub struct Dashboard {
@@ -59,6 +61,11 @@ pub struct Dashboard {
     menu_open: bool,
     /// When the menu last opened or closed, for its fade.
     menu_at: f64,
+    /// Whether the menu's provider switches are unfolded; folded again each time it opens.
+    providers_open: bool,
+    settings_open: bool,
+    /// When Settings last opened or closed, for its fade.
+    settings_at: f64,
     /// When each visible card first showed up (cards shown later fade in on their own).
     born: HashMap<String, f64>,
     /// Last frame's cards and where they were drawn, to fade out a card that goes away.
@@ -120,6 +127,15 @@ const MIN_CARD_W: f32 = 220.0;
 const TURN: f64 = 0.6;
 const DONE: f64 = 1.1;
 const MENU_FADE: f64 = 0.18;
+const SETTINGS_FADE: f64 = 0.2;
+/// Half the width of Settings' close mark.
+const CLOSE_R: f32 = 3.5;
+/// How long the provider switches take to unfold.
+const UNFOLD: f32 = 0.2;
+/// A menu or Settings row.
+const ITEM_H: f32 = 34.0;
+/// The window's resize edges, which Settings leaves free.
+const EDGE: f32 = 5.0;
 /// How long a card that goes away takes to fade out.
 const LEAVE: f64 = 0.22;
 
@@ -133,6 +149,9 @@ impl Dashboard {
             done_at: None,
             menu_open: false,
             menu_at: f64::NEG_INFINITY,
+            providers_open: false,
+            settings_open: false,
+            settings_at: f64::NEG_INFINITY,
             born: HashMap::new(),
             last: HashMap::new(),
             leaving: Vec::new(),
@@ -169,10 +188,11 @@ impl Dashboard {
         self.spin_from.is_some()
             || self.done_at.is_some_and(|t| now - t < DONE)
             || now - self.menu_at < MENU_FADE
+            || now - self.settings_at < SETTINGS_FADE
     }
 
     /// Refresh and menu buttons in the title bar, ending at `right` (left of the window
-    /// buttons), and the menu itself.
+    /// buttons), the menu itself and Settings.
     pub fn title_buttons(
         &mut self,
         ui: &mut Ui,
@@ -248,29 +268,37 @@ impl Dashboard {
         if menu_clicked {
             self.menu_open = !self.menu_open;
             self.menu_at = now;
+            if self.menu_open {
+                // Folded at once, so the menu never reopens mid-fold.
+                self.providers_open = false;
+                ui.ctx()
+                    .animate_bool_with_time(ui.scope_id().with("providers-open"), false, 0.0);
+            }
         }
 
-        // The menu, right-aligned under its button.
-        const ITEM_H: f32 = 34.0;
+        // The menu, right-aligned under its button: Providers, Settings, then the icon buttons.
         const MENU_W: f32 = 250.0;
         const MENU_PAD: f32 = 6.0;
-        // Divider plus the "CARDS" caption above the card switches.
-        const SECTION_H: f32 = 34.0;
+        const DIVIDER_H: f32 = 12.0;
+        const ICONS_H: f32 = 40.0;
         let cards = switches(f.accounts, f.prefs, f.now);
-        let cards_h = if cards.is_empty() {
+        let unfolded = ease_in_out(ui.ctx().animate_bool_with_time(
+            ui.scope_id().with("providers-open"),
+            self.providers_open,
+            UNFOLD,
+        ));
+        let list_h = unfolded * ITEM_H * cards.len() as f32;
+        let providers_h = if cards.is_empty() {
             0.0
         } else {
-            SECTION_H + ITEM_H * cards.len() as f32
+            ITEM_H + list_h
         };
-        let items: Vec<Item> = [Item::Lang, Item::Theme, Item::GitHub, Item::Update]
-            .into_iter()
-            .chain(f.autostart.map(|_| Item::Startup))
-            .chain([Item::Log])
-            .collect();
-        let items_h = ITEM_H * items.len() as f32;
         let menu_rect = Rect::from_min_size(
             pos2(menu_c.x + BTN_R - MENU_W, menu_c.y + BTN_R + 6.0),
-            vec2(MENU_W, items_h + cards_h + MENU_PAD * 2.0),
+            vec2(
+                MENU_W,
+                providers_h + ITEM_H + DIVIDER_H + ICONS_H + MENU_PAD * 2.0,
+            ),
         );
         let fade = ((now - self.menu_at) / MENU_FADE).min(1.0) as f32;
         let shown = if self.menu_open {
@@ -287,160 +315,52 @@ impl Dashboard {
                     let rect = menu_rect.translate(vec2(0.0, (1.0 - shown) * -4.0));
                     let _ = ui.allocate_exact_size(menu_rect.size(), Sense::hover());
                     let p = ui.painter().clone();
-                    let shadow = egui::epaint::Shadow {
-                        offset: [0, 6],
-                        blur: 18,
-                        spread: 0,
-                        color: Color32::from_black_alpha(
-                            ((if pal.dark { 90.0 } else { 26.0 }) * shown) as u8,
-                        ),
-                    };
-                    p.add(shadow.as_shape(rect, CornerRadius::same(10)));
-                    p.rect_filled(rect, CornerRadius::same(10), pal.card.gamma_multiply(shown));
-                    p.rect_stroke(
-                        rect,
-                        CornerRadius::same(10),
-                        Stroke::new(1.0, pal.border.gamma_multiply(shown)),
-                        StrokeKind::Inside,
-                    );
-                    let mut chosen = None;
-                    for (i, &item) in items.iter().enumerate() {
-                        let r = Rect::from_min_size(
-                            pos2(
-                                rect.left() + MENU_PAD,
-                                rect.top() + MENU_PAD + i as f32 * ITEM_H,
-                            ),
+                    surface(&p, pal, rect, shown);
+                    let row = |y: f32| {
+                        Rect::from_min_size(
+                            pos2(rect.left() + MENU_PAD, y),
                             vec2(MENU_W - MENU_PAD * 2.0, ITEM_H),
-                        );
-                        let resp = ui.interact(r, ui.scope_id().with(("item", i)), Sense::click());
-                        let h = ui.ctx().animate_bool_with_time(
-                            ui.scope_id().with(("item-h", i)),
-                            resp.hovered(),
-                            0.15,
-                        );
-                        if h > 0.0 {
-                            p.rect_filled(
-                                r,
-                                CornerRadius::same(7),
-                                pal.track.gamma_multiply(h * shown),
-                            );
-                        }
-                        let ink =
-                            lerp_color(pal.muted, pal.text, 0.55 + 0.45 * h).gamma_multiply(shown);
-                        let ic = pos2(r.left() + 18.0, r.center().y);
-                        match item {
-                            Item::Lang => {
-                                p.text(
-                                    ic + vec2(0.0, 0.5),
-                                    Align2::CENTER_CENTER,
-                                    lang.code(),
-                                    FontId::new(10.5, FontFamily::Name(SEMIBOLD.into())),
-                                    ink,
-                                );
-                            }
-                            Item::Theme => theme_icon(&p, ic, f.theme, ink, pal.card),
-                            Item::GitHub => icons::paint_github(
-                                ui,
-                                Rect::from_center_size(ic, vec2(15.0, 15.0)),
-                                ink,
-                            ),
-                            Item::Update => update_icon(&p, ic, ink),
-                            Item::Startup => power_icon(&p, ic, ink),
-                            Item::Log => log_icon(&p, ic, ink),
-                        }
-                        let word = match item {
-                            Item::Lang => lang.t("IDIOMA", "LANGUAGE"),
-                            Item::Theme => lang.t("TEMA", "THEME"),
-                            Item::GitHub => "GITHUB",
-                            Item::Update => lang.t("ATUALIZAR", "UPDATE"),
-                            Item::Startup => lang.t("INICIAR COM O WINDOWS", "START WITH WINDOWS"),
-                            Item::Log => lang.t("REGISTRO DE USO", "USAGE LOG"),
-                        };
-                        p.text(
-                            pos2(r.left() + 40.0, r.center().y + 0.5),
-                            Align2::LEFT_CENTER,
-                            word,
-                            FontId::new(12.0, FontFamily::Name(SEMIBOLD.into())),
-                            ink,
-                        );
-                        // A quiet note on the right: the current theme, or the update check.
-                        let note = match (item, &f.update) {
-                            (Item::Theme, _) => Some((f.theme.name(lang).to_string(), pal.faint)),
-                            (
-                                Item::Update,
-                                UpdateState::Checking
-                                | UpdateState::Installing
-                                | UpdateState::Ready,
-                            ) => Some(("\u{2026}".to_string(), pal.faint)),
-                            (Item::Update, UpdateState::UpToDate) => {
-                                Some((lang.t("em dia", "up to date").to_string(), pal.ok))
-                            }
-                            (Item::Update, UpdateState::Available(v, ..)) => {
-                                Some((format!("v{v}"), pal.warn))
-                            }
-                            (Item::Update, UpdateState::Failed) => {
-                                Some((lang.t("sem conex\u{e3}o", "offline").to_string(), pal.faint))
-                            }
-                            _ => None,
-                        };
-                        if let Some((text, color)) = note {
-                            p.text(
-                                pos2(r.right() - 10.0, r.center().y + 0.5),
-                                Align2::RIGHT_CENTER,
-                                text,
-                                FontId::proportional(11.5),
-                                color.gamma_multiply(shown),
-                            );
-                        }
-                        if let (Item::Startup, Some(on)) = (item, f.autostart) {
-                            let on = ui.ctx().animate_bool_with_time(
-                                ui.scope_id().with("autostart-on"),
-                                on,
-                                0.2,
-                            );
-                            switch(&p, pal, pos2(r.right() - 22.0, r.center().y), on, shown);
-                        }
-                        if item == Item::Log {
-                            let on = ui.ctx().animate_bool_with_time(
-                                ui.scope_id().with("log-on"),
-                                f.prefs.log_usage,
-                                0.2,
-                            );
-                            switch(&p, pal, pos2(r.right() - 22.0, r.center().y), on, shown);
-                        }
-                        if resp.clicked() {
-                            chosen = Some(item);
-                        }
-                    }
-                    // Card switches: each card can be hidden and shown again.
+                        )
+                    };
+                    let mut y = rect.top() + MENU_PAD;
                     let mut toggled: Option<Switch> = None;
                     if !cards.is_empty() {
-                        let top = rect.top() + MENU_PAD + items_h;
-                        p.line_segment(
-                            [
-                                pos2(rect.left() + MENU_PAD + 4.0, top + 6.0),
-                                pos2(rect.right() - MENU_PAD - 4.0, top + 6.0),
-                            ],
-                            Stroke::new(1.0, pal.border.gamma_multiply(shown)),
-                        );
-                        p.text(
-                            pos2(rect.left() + MENU_PAD + 10.0, top + 22.0),
-                            Align2::LEFT_CENTER,
-                            lang.t("CARTÕES", "CARDS"),
-                            FontId::new(10.5, FontFamily::Name(SEMIBOLD.into())),
-                            pal.faint.gamma_multiply(shown),
-                        );
+                        let r = row(y);
+                        let name = lang.t("PROVEDORES", "PROVIDERS");
+                        let (resp, ic, ink) = menu_row(ui, &p, pal, "providers", r, name, shown);
+                        providers_icon(&p, ic, ink);
+                        chevron(&p, pos2(r.right() - 22.0, r.center().y), unfolded, ink);
+                        if resp.clicked() {
+                            self.providers_open = !self.providers_open;
+                            ui.ctx().request_repaint();
+                        }
+                        y += ITEM_H;
+                    }
+                    // Provider switches: each card can be hidden and shown again.
+                    if list_h > 0.0 {
+                        let clip = ui.clip_rect();
+                        let list = Rect::from_min_size(pos2(rect.left(), y), vec2(MENU_W, list_h));
+                        ui.set_clip_rect(clip.intersect(list));
+                        let p = ui.painter().clone();
                         for (i, card) in cards.iter().enumerate() {
                             let key = &card.key;
-                            let r = Rect::from_min_size(
-                                pos2(rect.left() + MENU_PAD, top + SECTION_H + i as f32 * ITEM_H),
-                                vec2(MENU_W - MENU_PAD * 2.0, ITEM_H),
-                            );
+                            let r = row(y + i as f32 * ITEM_H);
+                            if !r.intersects(list) {
+                                break;
+                            }
                             let resp = ui.interact(
-                                r,
+                                r.intersect(list),
                                 ui.scope_id().with(("card-sw", key)),
                                 Sense::click(),
                             );
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::Role::CheckBox,
+                                    true,
+                                    card.on,
+                                    &card.title,
+                                )
+                            });
                             let h = ui.ctx().animate_bool_with_time(
                                 ui.scope_id().with(("card-sw-h", key)),
                                 resp.hovered(),
@@ -471,7 +391,7 @@ impl Dashboard {
                             // A long account name stops short of the switch.
                             let room =
                                 Rect::from_x_y_ranges(r.left()..=r.right() - 42.0, r.y_range());
-                            p.with_clip_rect(room).text(
+                            p.with_clip_rect(room.intersect(list)).text(
                                 pos2(r.left() + 40.0, r.center().y + 0.5),
                                 Align2::LEFT_CENTER,
                                 &card.title,
@@ -483,39 +403,46 @@ impl Dashboard {
                                 toggled = Some(card.clone());
                             }
                         }
+                        ui.set_clip_rect(clip);
+                        y += list_h;
                     }
-                    (chosen, toggled)
+
+                    let name = lang.t("CONFIGURA\u{c7}\u{d5}ES", "SETTINGS");
+                    let (resp, ic, ink) = menu_row(ui, &p, pal, "settings", row(y), name, shown);
+                    settings_icon(&p, ic, ink, pal.card);
+                    if resp.clicked() {
+                        self.close_menu(now);
+                        self.settings_open = true;
+                        self.settings_at = now;
+                        ui.ctx().request_repaint();
+                    }
+                    y += ITEM_H;
+
+                    p.line_segment(
+                        [
+                            pos2(rect.left() + MENU_PAD + 4.0, y + DIVIDER_H / 2.0),
+                            pos2(rect.right() - MENU_PAD - 4.0, y + DIVIDER_H / 2.0),
+                        ],
+                        Stroke::new(1.0, pal.border.gamma_multiply(shown)),
+                    );
+                    y += DIVIDER_H;
+                    self.icon_buttons(
+                        ui,
+                        pal,
+                        f,
+                        pos2(rect.center().x, y + ICONS_H / 2.0),
+                        shown,
+                        &mut act,
+                    );
+                    toggled
                 });
-            let (chosen, toggled) = area.inner;
-            match toggled {
+            match area.inner {
                 Some(Switch {
                     key,
                     card: Some(card),
                     ..
                 }) => act.toggle_inactive = Some((key, card)),
                 other => act.toggle_card = other.map(|s| s.key),
-            }
-            match chosen {
-                Some(Item::Lang) => act.toggle_lang = true,
-                Some(Item::Theme) => act.cycle_theme = true,
-                Some(Item::Startup) => act.toggle_autostart = true,
-                Some(Item::Log) => act.toggle_log = true,
-                Some(Item::GitHub) => {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(icons::REPO_URL));
-                    self.close_menu(now);
-                }
-                Some(Item::Update) => match &f.update {
-                    UpdateState::Available(_, _, asset) => {
-                        act.install_update = true;
-                        // Without an installable exe the click opens the release page.
-                        if asset.is_none() {
-                            self.close_menu(now);
-                        }
-                    }
-                    UpdateState::Installing | UpdateState::Ready => {}
-                    _ => act.check_update = true,
-                },
-                None => {}
             }
         }
         // Close on Escape or a click anywhere else.
@@ -530,6 +457,7 @@ impl Dashboard {
                 self.close_menu(now);
             }
         }
+        self.settings(ui, pal, f, bar, &mut act);
         if self.animating(now) {
             ui.ctx().request_repaint();
         }
@@ -540,6 +468,265 @@ impl Dashboard {
         if self.menu_open {
             self.menu_open = false;
             self.menu_at = now;
+        }
+    }
+
+    /// The menu's bottom row, centred on `mid`: GitHub, Theme and Update.
+    fn icon_buttons(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        f: &Frame<'_>,
+        mid: Pos2,
+        shown: f32,
+        act: &mut Actions,
+    ) {
+        let now = ui.input(|i| i.time);
+        let lang = f.lang;
+        let mut p = ui.painter().clone();
+        p.multiply_opacity(shown);
+        let tips = [
+            "GitHub".to_string(),
+            theme_tip(f.theme, lang),
+            update_tip(&f.update, lang),
+        ];
+        for (i, tip) in tips.into_iter().enumerate() {
+            let c = mid + vec2((i as f32 - 1.0) * (CIRCLE + BTN_GAP), 0.0);
+            let (resp, hover) =
+                self.round_button(ui, &p, pal, c, ["github", "theme", "update"][i], false);
+            let ink = lerp_color(pal.muted, pal.text, 0.55 + 0.45 * hover);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tip));
+            let clicked = resp.clicked();
+            resp.on_hover_text(&tip);
+            match i {
+                0 => {
+                    icons::paint_github(
+                        ui,
+                        Rect::from_center_size(c, vec2(15.0, 15.0)),
+                        ink.gamma_multiply(shown),
+                    );
+                    if clicked {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(icons::REPO_URL));
+                        self.close_menu(now);
+                    }
+                }
+                1 => {
+                    let fill = lerp_color(pal.card, pal.card_hover, hover);
+                    theme_icon(&p, c, f.theme, ink, fill);
+                    act.cycle_theme |= clicked;
+                }
+                _ => {
+                    update_mark(&p, pal, c, &f.update, ink);
+                    if clicked && update_click(&f.update, act) {
+                        self.close_menu(now);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Settings, a card centred over the dimmed window: GitHub, Language, Refresh interval,
+    /// Start with Windows, Theme, Update, Usage log, with a bare close mark beside the first.
+    fn settings(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        f: &Frame<'_>,
+        bar: Rect,
+        act: &mut Actions,
+    ) {
+        const W: f32 = 300.0;
+        // Around the rows: with a row's own room above and below its capitals, 24px shows.
+        const PAD: f32 = 12.0;
+        let now = ui.input(|i| i.time);
+        let lang = f.lang;
+        let fade = ((now - self.settings_at) / SETTINGS_FADE).min(1.0) as f32;
+        let shown = if self.settings_open {
+            ease_out_cubic(fade)
+        } else {
+            1.0 - ease_out_cubic(fade)
+        };
+        if shown <= 0.0 {
+            return;
+        }
+        let items: Vec<Item> = [Item::GitHub, Item::Lang, Item::Refresh]
+            .into_iter()
+            .chain(f.autostart.map(|_| Item::Startup))
+            .chain([Item::Theme, Item::Update, Item::Log])
+            .collect();
+        let full = ui.max_rect();
+        let size = vec2(
+            W.min(full.width() - 48.0),
+            ITEM_H * items.len() as f32 + PAD * 2.0,
+        );
+        let card = Rect::from_center_size(full.center(), size);
+        // The title bar and the resize edges keep working around Settings.
+        let body = Rect::from_min_max(pos2(full.left(), bar.bottom()), full.max);
+        let blocked = Rect::from_min_max(
+            pos2(body.left() + EDGE, body.top()),
+            body.max - Vec2::splat(EDGE),
+        );
+        let mut close = false;
+        egui::Area::new(ui.scope_id().with("settings"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(blocked.min)
+            .interactable(self.settings_open)
+            .show(ui.ctx(), |ui| {
+                let (_, back) = ui.allocate_exact_size(blocked.size(), Sense::click());
+                let p = ui.painter().clone();
+                let dim = if pal.dark { 140.0 } else { 60.0 };
+                p.rect_filled(
+                    body,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha((dim * shown) as u8),
+                );
+                let rect = card.translate(vec2(0.0, (1.0 - shown) * 12.0));
+                surface(&p, pal, rect, shown);
+                close |= back.clicked()
+                    && back
+                        .interact_pointer_pos()
+                        .is_some_and(|at| !rect.contains(at));
+
+                let mut faded = p.clone();
+                faded.multiply_opacity(shown);
+                // Level with the first row, its right end 24px in, like the switches.
+                let c = pos2(
+                    rect.right() - 24.0 - CLOSE_R,
+                    rect.top() + PAD + ITEM_H / 2.0,
+                );
+                let x = ui.interact(resp_rect(c), ui.scope_id().with("close"), Sense::click());
+                let hover = ui.ctx().animate_bool_with_time(
+                    ui.scope_id().with("close-h"),
+                    x.hovered(),
+                    0.15,
+                );
+                let ink = lerp_color(pal.muted, pal.text, hover).gamma_multiply(shown);
+                close_icon(&p, c, ink);
+
+                for (i, &item) in items.iter().enumerate() {
+                    let mut r = Rect::from_min_size(
+                        pos2(rect.left() + PAD, rect.top() + PAD + i as f32 * ITEM_H),
+                        vec2(rect.width() - PAD * 2.0, ITEM_H),
+                    );
+                    // The first row stops short of the close mark.
+                    if i == 0 {
+                        r.max.x = c.x - BTN_R;
+                    }
+                    let (id, name, on) = match item {
+                        Item::GitHub => ("github", "GITHUB", None),
+                        Item::Lang => ("lang", lang.t("IDIOMA", "LANGUAGE"), None),
+                        Item::Refresh => (
+                            "refresh",
+                            lang.t("INTERVALO DE ATUALIZA\u{c7}\u{c3}O", "REFRESH INTERVAL"),
+                            None,
+                        ),
+                        Item::Startup => (
+                            "autostart",
+                            lang.t("INICIAR COM O WINDOWS", "START WITH WINDOWS"),
+                            f.autostart,
+                        ),
+                        Item::Theme => ("theme", lang.t("TEMA", "THEME"), None),
+                        Item::Update => ("update", lang.t("ATUALIZAR", "UPDATE"), None),
+                        Item::Log => (
+                            "log",
+                            lang.t("REGISTRO DE USO", "USAGE LOG"),
+                            Some(f.prefs.log_usage),
+                        ),
+                    };
+                    let (resp, ic, ink) = menu_row(ui, &p, pal, id, r, name, shown);
+                    // What the menu's icon buttons say in their tooltips.
+                    let tip = match item {
+                        Item::Theme => Some(theme_tip(f.theme, lang)),
+                        Item::Update => Some(update_tip(&f.update, lang)),
+                        _ => None,
+                    };
+                    if let Some(tip) = &tip {
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, tip)
+                        });
+                    }
+                    match item {
+                        Item::GitHub => icons::paint_github(
+                            ui,
+                            Rect::from_center_size(ic, vec2(15.0, 15.0)),
+                            ink,
+                        ),
+                        Item::Theme => {
+                            // The moon is cut out in the row's own fill, hovered or not.
+                            let h = ui.ctx().animate_bool_with_time(
+                                ui.scope_id().with(("row-h", id)),
+                                resp.hovered(),
+                                0.15,
+                            );
+                            let fill = lerp_color(pal.card, pal.track, h);
+                            theme_icon(&p, ic, f.theme, ink, fill.gamma_multiply(shown));
+                        }
+                        Item::Update => update_mark(&faded, pal, ic, &f.update, ink),
+                        Item::Lang => {
+                            p.text(
+                                ic + vec2(0.0, 0.5),
+                                Align2::CENTER_CENTER,
+                                lang.code(),
+                                FontId::new(10.5, FontFamily::Name(SEMIBOLD.into())),
+                                ink,
+                            );
+                        }
+                        Item::Refresh => {
+                            clock_icon(&p, ic, ink);
+                            let value = refresh_value(f.prefs.refresh_mins);
+                            resp.widget_info(|| {
+                                let said = format!("{name} \u{b7} {value}");
+                                egui::WidgetInfo::labeled(egui::Role::Button, true, said)
+                            });
+                            p.text(
+                                pos2(r.right() - 12.0, r.center().y + 0.5),
+                                Align2::RIGHT_CENTER,
+                                value,
+                                FontId::proportional(11.5),
+                                pal.muted.gamma_multiply(shown),
+                            );
+                        }
+                        Item::Startup => power_icon(&p, ic, ink),
+                        Item::Log => log_icon(&p, ic, ink),
+                    }
+                    if let Some(on) = on {
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, name)
+                        });
+                        let on = ui.ctx().animate_bool_with_time(
+                            ui.scope_id().with((id, "on")),
+                            on,
+                            0.2,
+                        );
+                        switch(&p, pal, pos2(r.right() - 25.0, r.center().y), on, shown);
+                    }
+                    if resp.clicked() {
+                        match item {
+                            Item::GitHub => {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(icons::REPO_URL));
+                                close = true;
+                            }
+                            Item::Lang => act.toggle_lang = true,
+                            Item::Refresh => act.cycle_refresh = true,
+                            Item::Startup => act.toggle_autostart = true,
+                            Item::Theme => act.cycle_theme = true,
+                            Item::Update => close |= update_click(&f.update, act),
+                            Item::Log => act.toggle_log = true,
+                        }
+                    }
+                    if let Some(tip) = tip {
+                        resp.on_hover_text(tip);
+                    }
+                }
+                let name = lang.t("Fechar", "Close");
+                x.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+                close |= x.clicked();
+                x.on_hover_text(name);
+            });
+        if self.settings_open && (close || ui.input(|i| i.key_pressed(egui::Key::Escape))) {
+            self.settings_open = false;
+            self.settings_at = now;
+            ui.ctx().request_repaint();
         }
     }
 
@@ -869,11 +1056,11 @@ impl Dashboard {
                 );
             }
             Reading::Ok(groups) => {
-                // Concentric rings, outer to inner: hours, week, month (the tightest window
-                // of each). Same place and size on every card; a ring shows only if it applies.
+                // Concentric rings, outer to inner: hours, week, month (the windows of the most
+                // urgent group, Account::ring_group). Same place and size on every card; a ring shows only if it applies.
                 let rc = pos2(inner.right() - BTN_R, hy);
                 let mut tip = Vec::new();
-                for (i, w) in acc.by_period().into_iter().enumerate() {
+                for (i, w) in acc.by_period(f.now).into_iter().enumerate() {
                     let Some(w) = w else { continue };
                     let st = w.status(f.now);
                     let v = self.tweens.get(
@@ -1074,12 +1261,124 @@ impl Dashboard {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Item {
-    Lang,
-    Theme,
     GitHub,
-    Update,
+    Lang,
+    Refresh,
     Startup,
+    Theme,
+    Update,
     Log,
+}
+
+/// The surface of the menu and of Settings: shadow, fill and hairline.
+fn surface(p: &Painter, pal: &Palette, rect: Rect, shown: f32) {
+    let shadow = egui::epaint::Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: Color32::from_black_alpha(((if pal.dark { 90.0 } else { 26.0 }) * shown) as u8),
+    };
+    p.add(shadow.as_shape(rect, CornerRadius::same(CARD_R)));
+    p.rect_filled(
+        rect,
+        CornerRadius::same(CARD_R),
+        pal.card.gamma_multiply(shown),
+    );
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(CARD_R),
+        Stroke::new(1.0, pal.border.gamma_multiply(shown)),
+        StrokeKind::Inside,
+    );
+}
+
+/// A menu or Settings row: its click, hover fill and name. Returns the response, where the
+/// row's icon goes and its ink.
+fn menu_row(
+    ui: &Ui,
+    p: &Painter,
+    pal: &Palette,
+    id: &str,
+    r: Rect,
+    name: &str,
+    shown: f32,
+) -> (Response, Pos2, Color32) {
+    let resp = ui.interact(r, ui.scope_id().with(("row", id)), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    let h =
+        ui.ctx()
+            .animate_bool_with_time(ui.scope_id().with(("row-h", id)), resp.hovered(), 0.15);
+    if h > 0.0 {
+        p.rect_filled(
+            r,
+            CornerRadius::same(7),
+            pal.track.gamma_multiply(h * shown),
+        );
+    }
+    let ink = lerp_color(pal.muted, pal.text, 0.55 + 0.45 * h).gamma_multiply(shown);
+    p.text(
+        pos2(r.left() + 40.0, r.center().y + 0.5),
+        Align2::LEFT_CENTER,
+        name,
+        FontId::new(12.0, FontFamily::Name(SEMIBOLD.into())),
+        ink,
+    );
+    (resp, pos2(r.left() + 18.0, r.center().y), ink)
+}
+
+/// The refresh interval as Settings shows it.
+fn refresh_value(mins: Option<u32>) -> String {
+    mins.map_or_else(|| "AUTO".to_string(), |m| format!("{m} MIN"))
+}
+
+/// The Theme button's tooltip: what it is and the mode in use.
+fn theme_tip(mode: ThemeMode, lang: Lang) -> String {
+    format!("{} \u{b7} {}", lang.t("Tema", "Theme"), mode.name(lang))
+}
+
+/// The Update icon as the last check left it, in the menu and in Settings.
+fn update_mark(p: &Painter, pal: &Palette, c: Pos2, state: &UpdateState, ink: Color32) {
+    match state {
+        UpdateState::Checking | UpdateState::Installing | UpdateState::Ready => {
+            update_icon(p, c, pal.faint);
+        }
+        UpdateState::UpToDate => check_icon(p, c, 1.0, pal.ok),
+        UpdateState::Failed => update_icon(p, c, pal.warn),
+        UpdateState::Available(..) => {
+            update_icon(p, c, ink);
+            p.circle_filled(c + vec2(DOT_AT, -DOT_AT), DOT_R, pal.ok);
+        }
+        UpdateState::Idle => update_icon(p, c, ink),
+    }
+}
+
+/// A click on Update: install what waits, or check again. True when it leaves for the release
+/// page (there is no installable exe), so whatever was clicked can close.
+fn update_click(state: &UpdateState, act: &mut Actions) -> bool {
+    match state {
+        UpdateState::Available(_, _, asset) => {
+            act.install_update = true;
+            return asset.is_none();
+        }
+        UpdateState::Installing | UpdateState::Ready => {}
+        _ => act.check_update = true,
+    }
+    false
+}
+
+/// The Update button's tooltip: what it is and how the last check went.
+fn update_tip(state: &UpdateState, lang: Lang) -> String {
+    let name = lang.t("Atualizar", "Update");
+    let note = match state {
+        UpdateState::Idle => return name.to_string(),
+        UpdateState::Checking | UpdateState::Installing | UpdateState::Ready => {
+            "\u{2026}".to_string()
+        }
+        UpdateState::UpToDate => lang.t("em dia", "up to date").to_string(),
+        UpdateState::Available(v, ..) => format!("v{v}"),
+        UpdateState::Failed => lang.t("sem conex\u{e3}o", "offline").to_string(),
+    };
+    format!("{name} \u{b7} {note}")
 }
 
 fn resp_rect(c: Pos2) -> Rect {
@@ -1211,7 +1510,7 @@ fn card_height(a: &Account, m: &Metrics) -> f32 {
     m.pad * 2.0 + m.head + m.gap * BODY_GAP + body
 }
 
-/// One switch of the menu's card list.
+/// One switch of the menu's provider list.
 #[derive(Clone)]
 struct Switch {
     key: String,
@@ -1512,4 +1811,231 @@ fn power_icon(p: &Painter, c: Pos2, color: Color32) {
         .collect();
     p.add(Shape::line(pts, PathStroke::new(s.width, s.color)));
     p.line_segment([c + vec2(0.0, -7.5), c + vec2(0.0, -1.0)], s);
+}
+
+/// Four tiles: the providers' cards.
+fn providers_icon(p: &Painter, c: Pos2, color: Color32) {
+    for d in [
+        vec2(-3.5, -3.5),
+        vec2(3.5, -3.5),
+        vec2(-3.5, 3.5),
+        vec2(3.5, 3.5),
+    ] {
+        p.rect_stroke(
+            Rect::from_center_size(c + d, Vec2::splat(5.0)),
+            1.0,
+            Stroke::new(1.2, color),
+            StrokeKind::Middle,
+        );
+    }
+}
+
+/// Two sliders: Settings.
+fn settings_icon(p: &Painter, c: Pos2, color: Color32, bg: Color32) {
+    let s = Stroke::new(1.5, color);
+    for (dy, knob) in [(-3.5, 2.5), (3.5, -2.5)] {
+        p.line_segment([c + vec2(-6.5, dy), c + vec2(6.5, dy)], s);
+        p.circle(c + vec2(knob, dy), 2.4, bg, s);
+    }
+}
+
+/// Points right when folded and turns down as `open` goes 0 to 1.
+fn chevron(p: &Painter, c: Pos2, open: f32, color: Color32) {
+    let turn = egui::emath::Rot2::from_angle(open * TAU / 4.0);
+    let pts = [vec2(-2.0, -4.0), vec2(2.0, 0.0), vec2(-2.0, 4.0)]
+        .map(|v| c + turn * v)
+        .to_vec();
+    p.add(Shape::line(pts, PathStroke::new(1.5, color)));
+}
+
+/// A clock face: the refresh interval.
+fn clock_icon(p: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.5, color);
+    p.circle_stroke(c, 6.5, s);
+    p.line_segment([c, c + vec2(0.0, -3.5)], s);
+    p.line_segment([c, c + vec2(3.0, 0.0)], s);
+}
+
+fn close_icon(p: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.5, color);
+    let d = CLOSE_R;
+    p.line_segment([c + vec2(-d, -d), c + vec2(d, d)], s);
+    p.line_segment([c + vec2(-d, d), c + vec2(d, -d)], s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCREEN: Vec2 = vec2(800.0, 600.0);
+    // Where things land in an 800 x 600 window before any card is laid out.
+    const MENU_BUTTON: Pos2 = pos2(638.0, 19.0);
+    const FIRST_ROW: Pos2 = pos2(480.0, 62.0);
+    const SECOND_ROW: Pos2 = pos2(480.0, 96.0);
+    const THEME_ICON: Pos2 = pos2(527.0, 145.0);
+    const UPDATE_ICON: Pos2 = pos2(567.0, 145.0);
+    // Settings is 300 x 262 in the middle: from (250, 169), rows 34 apart.
+    const CLOSE_MARK: Pos2 = pos2(522.5, 198.0);
+
+    /// The middle of Settings' row `i`.
+    fn setting(i: u8) -> Pos2 {
+        pos2(300.0, 198.0 + 34.0 * f32::from(i))
+    }
+
+    struct Window {
+        ctx: egui::Context,
+        dash: Dashboard,
+        accounts: Vec<Account>,
+        prefs: Prefs,
+        time: f64,
+        /// Seconds between frames.
+        step: f64,
+    }
+
+    impl Window {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            let mut w = Self {
+                ctx,
+                dash: Dashboard::new(),
+                accounts: crate::demo::accounts(),
+                prefs: Prefs::default(),
+                time: 0.0,
+                step: 0.5,
+            };
+            w.frame(vec![]);
+            w
+        }
+
+        /// One frame `step` later; at half a second every animation has finished.
+        fn frame(&mut self, events: Vec<egui::Event>) -> Actions {
+            self.time += self.step;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let mut all = Actions::default();
+            let mut out = self.ctx.run_ui(input, |ui| {
+                let f = Frame {
+                    accounts: &self.accounts,
+                    busy: false,
+                    now: Utc::now(),
+                    lang: Lang::En,
+                    theme: ThemeMode::Light,
+                    update: UpdateState::Idle,
+                    prefs: &self.prefs,
+                    autostart: Some(false),
+                };
+                let bar = Rect::from_min_size(Pos2::ZERO, vec2(SCREEN.x, 38.0));
+                let act = self
+                    .dash
+                    .title_buttons(ui, &Palette::light(), &f, bar, SCREEN.x - 138.0);
+                all.cycle_theme |= act.cycle_theme;
+                all.toggle_lang |= act.toggle_lang;
+                all.check_update |= act.check_update;
+                all.toggle_autostart |= act.toggle_autostart;
+                all.toggle_log |= act.toggle_log;
+                all.cycle_refresh |= act.cycle_refresh;
+                all.toggle_card = all.toggle_card.take().or(act.toggle_card);
+            });
+            // Nothing is painted here.
+            out.textures_delta.clear();
+            all
+        }
+
+        fn click(&mut self, at: Pos2) -> Actions {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            self.frame(vec![egui::Event::PointerMoved(at)]);
+            self.frame(vec![button(true)]);
+            let act = self.frame(vec![button(false)]);
+            self.frame(vec![]);
+            act
+        }
+    }
+
+    #[test]
+    fn providers_start_folded_every_time_the_menu_opens() {
+        let mut w = Window::new();
+        w.click(MENU_BUTTON);
+        w.click(FIRST_ROW);
+        assert!(w.dash.providers_open);
+        assert!(w.click(SECOND_ROW).toggle_card.is_some());
+        w.click(MENU_BUTTON);
+        // Quick frames: reopened, the list must already be folded, not still folding.
+        w.step = 0.01;
+        w.click(MENU_BUTTON);
+        assert!(!w.dash.providers_open);
+        // Folded, Settings sits right under Providers.
+        assert!(w.click(SECOND_ROW).toggle_card.is_none());
+        assert!(w.dash.settings_open && !w.dash.menu_open);
+    }
+
+    #[test]
+    fn settings_holds_its_rows_in_alphabetical_order() {
+        let mut w = Window::new();
+        w.click(MENU_BUTTON);
+        w.click(SECOND_ROW);
+        assert!(w.click(setting(1)).toggle_lang);
+        assert!(w.click(setting(2)).cycle_refresh);
+        assert!(w.click(setting(3)).toggle_autostart);
+        assert!(w.click(setting(4)).cycle_theme);
+        assert!(w.click(setting(5)).check_update);
+        assert!(w.click(setting(6)).toggle_log);
+        assert!(w.dash.settings_open);
+        w.click(pos2(100.0, 500.0));
+        assert!(!w.dash.settings_open, "a click outside closes Settings");
+        w.click(MENU_BUTTON);
+        w.click(SECOND_ROW);
+        w.frame(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]);
+        assert!(!w.dash.settings_open, "Escape closes Settings");
+    }
+
+    #[test]
+    fn settings_closes_on_its_mark_and_on_github() {
+        let mut w = Window::new();
+        w.click(MENU_BUTTON);
+        w.click(SECOND_ROW);
+        w.click(CLOSE_MARK);
+        assert!(!w.dash.settings_open);
+        w.click(MENU_BUTTON);
+        w.click(SECOND_ROW);
+        w.click(setting(0));
+        assert!(!w.dash.settings_open, "the browser takes over");
+    }
+
+    #[test]
+    fn the_menu_ends_in_icon_buttons() {
+        let mut w = Window::new();
+        w.click(MENU_BUTTON);
+        assert!(w.click(THEME_ICON).cycle_theme);
+        assert!(w.click(UPDATE_ICON).check_update);
+        assert!(w.dash.menu_open);
+    }
+
+    #[test]
+    fn update_tooltip_says_how_the_check_went() {
+        assert_eq!(update_tip(&UpdateState::Idle, Lang::En), "Update");
+        assert_eq!(
+            update_tip(&UpdateState::UpToDate, Lang::En),
+            "Update · up to date"
+        );
+        assert_eq!(
+            update_tip(&UpdateState::Failed, Lang::Pt),
+            "Atualizar · sem conexão"
+        );
+    }
 }

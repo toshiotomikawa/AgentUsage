@@ -40,7 +40,9 @@ refresh_secs = 20                             # minimum 15
 share_port = 47321                            # read-only snapshot on 127.0.0.1
 ```
 
-Menu > **Usage log** (off by default) appends each change in a window to `%LOCALAPPDATA%\agent-usage\usage-log.jsonl`.
+Menu > Settings > **Refresh interval** (Auto, 2, 5, 10, 15 or 20 min) is how often Claude is read: Auto is every 12 min, so 15 and 20 are slower, and 2 min is the floor, as Anthropic rate-limits frequent usage checks. It changes Claude only; the others stay at every minute or less.
+
+Menu > Settings > **Usage log** (off by default) appends each change in a window to `%LOCALAPPDATA%\agent-usage\usage-log.jsonl`.
 
 ## Build
 

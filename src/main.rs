@@ -126,6 +126,7 @@ impl App {
             prefs.hidden.clear();
             prefs.shown.clear();
             prefs.log_usage = false;
+            prefs.refresh_mins = None;
         }
         #[cfg(windows)]
         let tray = if args.screenshot.is_none() {
@@ -283,6 +284,11 @@ impl eframe::App for App {
             && autostart::set(!on)
         {
             self.autostart = Some(autostart::enabled());
+            ctx.request_repaint();
+        }
+        if act.cycle_refresh {
+            self.prefs.cycle_refresh();
+            self.prefs.save();
             ctx.request_repaint();
         }
         if act.toggle_log {

@@ -2,6 +2,7 @@
 //! the others; results land in shared state and wake the UI.
 
 use crate::model::{Account, Provider, Reading};
+use crate::prefs::Prefs;
 use crate::providers::Source;
 use chrono::Utc;
 use std::collections::HashMap;
@@ -96,6 +97,9 @@ fn run(
             // The Refresh button also beats a backoff.
             crate::providers::lift_pauses();
         }
+        // Read on every pass, so the window and the background copy obey a change at once.
+        // Tests keep clear of the user's own choice.
+        let chosen = (!cfg!(test)).then(|| Prefs::load().refresh_mins).flatten();
         {
             let mut s = shared.lock().unwrap();
             s.last_refresh = Some(Utc::now());
@@ -156,7 +160,9 @@ fn run(
                 });
                 tried || read
             };
-            if let Some(min) = src.min_interval
+            if let Some(min) = src
+                .min_interval
+                .map(|own| interval(src.provider, own, chosen))
                 && fresh(min)
                 && (!manual || has_data())
                 && !reset_passed()
@@ -178,6 +184,24 @@ fn run(
         }
         // Collapse a burst of clicks into one refresh.
         while rx.try_recv().is_ok() {}
+    }
+}
+
+/// The least time between Claude reads. Each one asks Anthropic for the usage and starts a
+/// process of about 300 MB; asking every minute has been rate-limited before.
+const CLAUDE_FLOOR_SECS: u64 = 2 * 60;
+/// The most: the longest interval Settings offers.
+const CLAUDE_CEILING_SECS: u64 = 20 * 60;
+
+/// Seconds between reads of a source whose own pace is `own`, given the chosen minutes. Only
+/// Claude follows the choice, faster or slower than its own pace, between its floor and
+/// ceiling: the other slow source keeps reading every minute.
+fn interval(provider: Provider, own: u64, chosen: Option<u32>) -> u64 {
+    match chosen {
+        Some(mins) if provider == Provider::Claude => {
+            (u64::from(mins) * 60).clamp(CLAUDE_FLOOR_SECS, CLAUDE_CEILING_SECS)
+        }
+        _ => own,
     }
 }
 
@@ -543,6 +567,23 @@ mod tests {
         let failing = acc(now - d(900), now - d(200));
         assert!(!just_reset(&failing, Some(now - d(5)), now));
         assert!(just_reset(&failing, Some(now - d(199)), now));
+    }
+
+    #[test]
+    fn the_chosen_interval_moves_claude_between_its_floor_and_ceiling() {
+        let claude = |chosen| interval(Provider::Claude, 720, chosen);
+        assert_eq!(claude(None), 720);
+        assert_eq!(claude(Some(5)), 300);
+        assert_eq!(claude(Some(10)), 600);
+        // Slower than its own 12 minutes, when asked.
+        assert_eq!(claude(Some(15)), 900);
+        assert_eq!(claude(Some(20)), 1200);
+        // Values written by hand are held at the floor and the ceiling.
+        assert_eq!(claude(Some(1)), CLAUDE_FLOOR_SECS);
+        assert_eq!(claude(Some(0)), CLAUDE_FLOOR_SECS);
+        assert_eq!(claude(Some(60)), CLAUDE_CEILING_SECS);
+        assert_eq!(interval(Provider::Antigravity, 60, Some(2)), 60);
+        assert_eq!(interval(Provider::Antigravity, 60, Some(20)), 60);
     }
 
     #[test]

@@ -441,9 +441,12 @@ mod tests {
     }
 
     fn folder_with(name: &str, state: Option<&Value>) -> Folder {
+        // Tests run in parallel and may reuse a name: each call gets its own file.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "agent-usage-claude-test-{}-{name}.json",
-            std::process::id()
+            "agent-usage-claude-test-{}-{}-{name}.json",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_file(&path);
         if let Some(v) = state {

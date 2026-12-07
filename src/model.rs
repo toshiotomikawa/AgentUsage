@@ -157,6 +157,7 @@ impl Account {
         self.title.as_deref().unwrap_or(self.provider.name())
     }
 
+    #[cfg(test)]
     pub fn windows(&self) -> impl Iterator<Item = &Window> {
         let groups: &[Group] = match &self.reading {
             Reading::Ok(g) => g,
@@ -184,15 +185,50 @@ impl Window {
     }
 }
 
+/// `a` is strictly worse than `b`: higher `Window::status` (the rule that colours the bars),
+/// then the lower level. Equal rank is not worse.
+fn is_worse(a: &Window, b: &Window, now: DateTime<Utc>) -> bool {
+    (a.status(now), b.remaining) > (b.status(now), a.remaining)
+}
+
+/// The worse of two windows; `b` when they rank the same.
+fn worse<'a>(a: &'a Window, b: &'a Window, now: DateTime<Utc>) -> &'a Window {
+    if is_worse(a, b, now) { a } else { b }
+}
+
+impl Group {
+    /// This group's most urgent bar; `None` when it has no windows.
+    fn worst(&self, now: DateTime<Utc>) -> Option<&Window> {
+        self.windows.iter().reduce(|a, b| worse(a, b, now))
+    }
+}
+
 impl Account {
-    /// The tightest window of each period (hours, week, month), if the account has one.
-    pub fn by_period(&self) -> [Option<&Window>; 3] {
-        let mut out: [Option<&Window>; 3] = [None; 3];
-        for w in self.windows() {
-            let i = w.period() as usize;
-            if out[i].is_none_or(|b| w.remaining < b.remaining) {
-                out[i] = Some(w);
+    /// The group the card's rings stand for: the most urgent one, meaning the group whose worst
+    /// bar is worst by `Window::status`, then by the lower level. The first group wins a full
+    /// tie. `None` when no group has a window.
+    pub fn ring_group(&self, now: DateTime<Utc>) -> Option<&Group> {
+        let Reading::Ok(groups) = &self.reading else {
+            return None;
+        };
+        let mut best: Option<(&Group, &Window)> = None;
+        for g in groups {
+            let Some(w) = g.worst(now) else { continue };
+            if best.is_none_or(|(_, b)| is_worse(w, b, now)) {
+                best = Some((g, w));
             }
+        }
+        best.map(|(g, _)| g)
+    }
+
+    /// The window each ring stands for, one per period (hours, week, month), if the card's
+    /// most urgent group (`ring_group`) has one. Every ring is a bar of that one group, so the
+    /// rings match one set of bars. Two windows of one period in the group: the worse one.
+    pub fn by_period(&self, now: DateTime<Utc>) -> [Option<&Window>; 3] {
+        let mut out: [Option<&Window>; 3] = [None; 3];
+        for w in self.ring_group(now).into_iter().flat_map(|g| &g.windows) {
+            let i = w.period() as usize;
+            out[i] = Some(out[i].map_or(w, |b| worse(w, b, now)));
         }
         out
     }
@@ -415,9 +451,103 @@ mod limit_tests {
         assert_eq!(names, ["a", "b"]);
         // The duplicate keeps its most recent reading.
         assert!((groups[1].windows[0].remaining - 0.4).abs() < 1e-4);
-        let rings = out[0].by_period();
+        let rings = out[0].by_period(at(30));
         assert!((rings[0].unwrap().remaining - 0.4).abs() < 1e-4);
         assert!(rings[1].is_none() && rings[2].is_none());
+    }
+
+    /// One Claude-like card, one group per entry, built without merging.
+    fn card(groups: Vec<(&str, Vec<Window>)>) -> Account {
+        Account {
+            reading: Reading::Ok(
+                groups
+                    .into_iter()
+                    .map(|(name, windows)| Group {
+                        note: None,
+                        name: name.into(),
+                        windows,
+                    })
+                    .collect(),
+            ),
+            ..claude("c", "x", 1.0, 0)
+        }
+    }
+
+    /// A window `rem` full whose reset is `left_mins` away, of a `len_mins` window.
+    fn win(label: &str, rem: f32, left_mins: i64, len_mins: u64, now: DateTime<Utc>) -> Window {
+        Window::new(label, rem)
+            .resets(Some(now + chrono::Duration::minutes(left_mins)))
+            .length_mins(len_mins)
+    }
+
+    #[test]
+    fn rings_follow_the_most_urgent_group_only() {
+        let now = at(1_000_000);
+        let h = |rem, left| win("5 horas", rem, left, 300, now);
+        let w = |rem, left| win("Semanal", rem, left, 10_080, now);
+        // First account: 5 h 11% behind pace (amber), weekly 57%
+        // on pace (green). Second: 5 h 56% (green), weekly 9% (red).
+        let first = vec![h(0.11, 150), w(0.57, 3 * 1440)];
+        let second = vec![h(0.56, 120), w(0.09, 3 * 1440)];
+        assert_eq!(first[0].status(now), Status::Warning);
+        assert_eq!(first[1].status(now), Status::Ok);
+        assert_eq!(second[0].status(now), Status::Ok);
+        assert_eq!(second[1].status(now), Status::Critical);
+        let acc = card(vec![("amber", first), ("red", second)]);
+        assert_eq!(acc.ring_group(now).unwrap().name, "red");
+        let rings = acc.by_period(now);
+        let (outer, middle) = (rings[0].unwrap(), rings[1].unwrap());
+        assert!((outer.remaining - 0.56).abs() < 1e-4 && outer.status(now) == Status::Ok);
+        assert!((middle.remaining - 0.09).abs() < 1e-4 && middle.status(now) == Status::Critical);
+        assert!(rings[2].is_none());
+        // Order on the card does not matter.
+        let flipped = card(vec![
+            ("red", acc.ring_group(now).unwrap().windows.clone()),
+            ("amber", vec![h(0.11, 150), w(0.57, 3 * 1440)]),
+        ]);
+        assert_eq!(flipped.ring_group(now).unwrap().name, "red");
+    }
+
+    #[test]
+    fn equal_status_goes_to_the_lower_level_then_to_the_first_group() {
+        let now = at(1_000_000);
+        let h = |rem| win("5 horas", rem, 240, 300, now);
+        let w = |rem| win("Semanal", rem, 8000, 10_080, now);
+        // Both groups are amber at worst: the one whose worst bar is lower wins.
+        let acc = card(vec![
+            ("a", vec![h(0.30), w(0.90)]),
+            ("b", vec![h(0.20), w(0.95)]),
+        ]);
+        assert_eq!(acc.windows().next().unwrap().status(now), Status::Warning);
+        assert_eq!(acc.ring_group(now).unwrap().name, "b");
+        let rings = acc.by_period(now);
+        assert!((rings[0].unwrap().remaining - 0.20).abs() < 1e-4);
+        assert!((rings[1].unwrap().remaining - 0.95).abs() < 1e-4);
+        // A full tie keeps the first group.
+        let tie = card(vec![
+            ("a", vec![h(0.20), w(0.90)]),
+            ("b", vec![h(0.20), w(0.95)]),
+        ]);
+        assert_eq!(tie.ring_group(now).unwrap().name, "a");
+        assert!((tie.by_period(now)[1].unwrap().remaining - 0.90).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_ring_exists_only_if_the_chosen_group_has_that_period() {
+        let now = at(1_000_000);
+        // The urgent group has only a 5 h bar; the calm one has a weekly bar. No weekly ring.
+        let acc = card(vec![
+            ("urgent", vec![win("5 horas", 0.05, 120, 300, now)]),
+            ("calm", vec![win("Semanal", 0.90, 8000, 10_080, now)]),
+        ]);
+        let rings = acc.by_period(now);
+        assert!(rings[0].is_some() && rings[1].is_none() && rings[2].is_none());
+        // Groups with no windows (signed out) never lead.
+        let down = card(vec![
+            ("down", vec![]),
+            ("up", vec![win("5 horas", 0.9, 120, 300, now)]),
+        ]);
+        assert_eq!(down.ring_group(now).unwrap().name, "up");
     }
 
     #[test]

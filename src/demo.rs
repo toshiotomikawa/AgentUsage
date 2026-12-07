@@ -34,7 +34,8 @@ pub fn accounts() -> Vec<Account> {
             None,
             Some("personal"),
             one(vec![
-                w("5 horas", 0.97, 282, 300),
+                // Low but on pace (green); the work account's 5 h bar is behind pace (amber).
+                w("5 horas", 0.30, 90, 300),
                 w("Semanal", 0.81, 6 * 1440 + 360, 10_080),
             ]),
         ),
@@ -44,7 +45,7 @@ pub fn accounts() -> Vec<Account> {
             None,
             Some("work"),
             one(vec![
-                w("5 horas", 0.42, 150, 300),
+                w("5 horas", 0.42, 240, 300),
                 w("Semanal", 0.18, 2 * 1440, 10_080),
             ]),
         ),

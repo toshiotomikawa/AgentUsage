@@ -41,7 +41,12 @@ pub struct Prefs {
     pub shown: Vec<String>,
     /// Keep a local log of readings (see `usagelog`); off unless the user turns it on.
     pub log_usage: bool,
+    /// Minutes between reads of the slow source (see `poller::interval`); `None` is its own pace.
+    pub refresh_mins: Option<u32>,
 }
+
+/// The refresh intervals Settings offers, in minutes, after the automatic one.
+const REFRESH_MINS: [u32; 5] = [2, 5, 10, 15, 20];
 
 impl Prefs {
     pub fn toggle_card(&mut self, key: &str) {
@@ -50,6 +55,14 @@ impl Prefs {
         } else {
             self.hidden.push(key.to_string());
         }
+    }
+
+    /// Step through the refresh intervals: automatic, each fixed one, automatic again.
+    pub fn cycle_refresh(&mut self) {
+        self.refresh_mins = match self.refresh_mins {
+            None => Some(REFRESH_MINS[0]),
+            Some(now) => REFRESH_MINS.into_iter().find(|&m| m > now),
+        };
     }
 
     /// Whether an account that hid itself is turned back on and its card is not hidden.
@@ -88,5 +101,28 @@ impl Prefs {
         if let Ok(text) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(path, text);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_refresh_interval_cycles_and_survives_a_save() {
+        let mut prefs = Prefs::default();
+        let mut seen = vec![prefs.refresh_mins];
+        for _ in 0..6 {
+            prefs.cycle_refresh();
+            seen.push(prefs.refresh_mins);
+            let saved = serde_json::to_string(&prefs).unwrap();
+            let loaded: Prefs = serde_json::from_str(&saved).unwrap();
+            assert_eq!(loaded.refresh_mins, prefs.refresh_mins);
+        }
+        let steps = [2, 5, 10, 15, 20].map(Some);
+        assert_eq!(seen, [&[None][..], &steps, &[None]].concat());
+        // A file from before the setting keeps the automatic pace.
+        let old: Prefs = serde_json::from_str(r#"{"log_usage":true}"#).unwrap();
+        assert_eq!(old.refresh_mins, None);
     }
 }

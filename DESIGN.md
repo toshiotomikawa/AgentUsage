@@ -168,14 +168,28 @@ components:
     typography: "{typography.menu-item}"
     rounded: "{rounded.card}"
     padding: 6px
-    width: 200px
+    width: 250px
   menu-dark:
     backgroundColor: "{colors.card-dark}"
     textColor: "{colors.text-dark}"
     typography: "{typography.menu-item}"
     rounded: "{rounded.card}"
     padding: 6px
-    width: 200px
+    width: 250px
+  settings-light:
+    backgroundColor: "{colors.card-light}"
+    textColor: "{colors.text-light}"
+    typography: "{typography.menu-item}"
+    rounded: "{rounded.card}"
+    padding: 24px
+    width: 300px
+  settings-dark:
+    backgroundColor: "{colors.card-dark}"
+    textColor: "{colors.text-dark}"
+    typography: "{typography.menu-item}"
+    rounded: "{rounded.card}"
+    padding: 24px
+    width: 300px
   caption-light:
     textColor: "{colors.muted-light}"
     typography: "{typography.countdown}"
@@ -218,8 +232,8 @@ AgentUsage is a custom-painted desktop dashboard built in Rust with `eframe` and
 
 Neutral surfaces separate the window background, cards, and tracks, while semantic colors encode quota state across every provider:
 
-- **On pace (`#009051`):** healthy remaining quota matching or ahead of elapsed window time, active card switch tracks, and the update dot.
-- **Attention (`#c69035`):** 25% or less remaining, or usage more than 15% ahead of elapsed pace. Also the 12.5px line saying a Claude account's numbers are outdated.
+- **On pace (`#009051`):** healthy remaining quota matching or ahead of elapsed window time, active switch tracks, the up-to-date check and the update dot.
+- **Attention (`#c69035`):** 25% or less remaining, or usage more than 15% ahead of elapsed pace. Also the 12.5px line saying a Claude account's numbers are outdated, and the Update icon when the check could not connect.
 - **Critical (`#770001`):** under 10% remaining.
 - **Depleted (`#8f9394`):** under 0.5% remaining until reset.
 - **Close hover (`#c42b1c`):** title bar close button fill on pointer hover.
@@ -233,22 +247,30 @@ Runtime font loading reads `GoogleSans-Regular.ttf` and `GoogleSans-SemiBold.ttf
 - **Card titles:** 15.5px Semibold.
 - **Percentages:** 13.5px Semibold, right-aligned beside muted 12px countdowns.
 - **Window labels and account qualifiers:** 13px Regular.
-- **Group headers and menu section captions:** uppercase Semibold at 11px and 10.5px.
+- **Group headers:** uppercase Semibold at 11px.
+- **Menu and Settings rows:** uppercase Semibold at 12px; the language code beside Language is 10.5px.
 
 ## Layout
 
-A custom 38px title bar sits above the main dashboard, with 46px-wide window controls on the right and an app logo plus 12.5px title on the left, followed by " · " and the version in the muted text color. Two 28px round buttons (refresh and menu) align above the top-right corner of the card grid with a 12px gap. While a newer release waits, a 6px dot sits on the menu button's upper right edge, and its tooltip and accessible name say so. The menu's card list also has a switch, off at first, for each account that hid itself for lack of a subscription, named with the account when the provider has several; a long name clips before the switch.
+A custom 38px title bar sits above the main dashboard, with 46px-wide window controls on the right and an app logo plus 12.5px title on the left, followed by " · " and the version in the muted text color. Two 28px round buttons (refresh and menu) align above the top-right corner of the card grid with a 12px gap. While a newer release waits, a 6px dot sits on the menu button's upper right edge, and its tooltip and accessible name say so. 
+
+The menu holds, top to bottom: Providers (folded each time the menu opens; unfolds in 0.2s into one switch per card), Settings, a divider, and a centred row of three 28px icon buttons with a 12px gap: GitHub, Theme, Update. Their notes live in tooltips; Update shows a green check when up to date, turns amber when offline, fades while working and carries the 6px dot when a newer release waits. Both languages keep the English alphabetical order.
+
+Settings is a card centred in the window over a dimmed body (the title bar stays usable), fading and rising 12px in 0.2s. It has no title: its rows are GitHub, Language, Refresh interval (its value, AUTO or N MIN, in 11.5px muted text at the right; a click steps to the next), Start with Windows, Theme, Update and Usage log, in English alphabetical order in both languages. GitHub, Theme and Update repeat the menu's buttons on purpose, with the same icons and tooltips. The close mark is a bare 7px X with no circle, level with the first row and 24px from the right edge; 24px shows above the first row's capitals and below the last row's baseline. Settings closes on the X, Escape, a click outside or GitHub. Its width is 300px, or the window's less 48px.
+
+The provider list also has a switch, off at first, for each account that hid itself for lack of a subscription, named with the account when the provider has several; a long name clips before the switch.
 
 Cards arrange in an alphabetical row-major grid up to 1280px wide, using 1 column below 620px, 2 columns at 620px+, and 3 columns at 980px+, with a 220px minimum card width. Every card in a row shares the tallest card's height, and an incomplete final row stays left-aligned. When cards overflow vertically, density scales from `1.0` down to `0.6` in `0.05` steps, and window zoom steps down from `1.0` to `0.5` so everything fits without scrolling.
 
 ## Elevation & Depth
 
-Surfaces rely on 1px borders (`#e1e4e9` light, `#242429` dark) rather than heavy shadows. Light-mode cards add a subtle 2px downward hover shadow (`black` at alpha 10), and the foreground dropdown menu casts a soft shadow (`offset: [0, 6]`, `blur: 18`, alpha 26 light / 90 dark).
+Surfaces rely on 1px borders (`#e1e4e9` light, `#242429` dark) rather than heavy shadows. Light-mode cards add a subtle 2px downward hover shadow (`black` at alpha 10), and the foreground dropdown menu and Settings cast a soft shadow (`offset: [0, 6]`, `blur: 18`, alpha 26 light / 90 dark).
 
 ## Shapes
 
 - **Window frame and window buttons:** 0px corners, 1px hairline border (`border-hover`), 5px invisible resize edges.
-- **Cards and dropdown menu:** 10px corner radius (`CARD_R`), 24px card padding, 6px menu padding.
+- **Cards, dropdown menu and Settings:** 10px corner radius (`CARD_R`), 24px card and Settings padding (12px around Settings' 34px rows), 6px menu padding.
+- **Menu and Settings rows:** 34px high with 7px corners on hover.
 - **Round buttons, provider icon discs, and status rings:** 28px diameter (`CIRCLE`), 2px ring stroke width (`RING_W`) across up to three concentric rings (hours, week, month).
 - **Quota bars:** 6px height (`BAR_H`) with 3px pill corners and a vertical pace tick centered on the bar.
 
