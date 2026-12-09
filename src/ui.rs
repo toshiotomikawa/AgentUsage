@@ -1203,10 +1203,17 @@ impl Dashboard {
             lerp_color(pal.muted, pal.text, hover * 0.6).gamma_multiply(a),
         );
         // Right side: countdown (muted), then the percentage.
+        // A window reset since the last reading has no level yet: a dash for the percentage, a
+        // muted word in the countdown's place and a ghost bar, never a green 100%.
+        let awaiting = w.awaiting;
         let pct_g = p.layout_no_wrap(
-            format!("{}%", pct(v)),
+            if awaiting {
+                "—".to_string()
+            } else {
+                format!("{}%", pct(v))
+            },
             FontId::new(13.5, FontFamily::Name(SEMIBOLD.into())),
-            pal.text.gamma_multiply(a),
+            if awaiting { pal.muted } else { pal.text }.gamma_multiply(a),
         );
         let pct_w = pct_g.size().x;
         p.galley(
@@ -1214,6 +1221,15 @@ impl Dashboard {
             pct_g,
             pal.text,
         );
+        if awaiting {
+            p.text(
+                pos2(row.right() - pct_w - 10.0, line_y + 0.5),
+                Align2::RIGHT_CENTER,
+                lang.t("aguardando leitura", "awaiting reading"),
+                FontId::proportional(12.0),
+                pal.muted.gamma_multiply(a * 0.8),
+            );
+        }
         if let Some(at) = w.resets_at.filter(|_| !idle) {
             let left = (at - c.now_utc).num_seconds();
             p.text(
@@ -1233,7 +1249,9 @@ impl Dashboard {
             pal.track
         };
         p.rect_filled(bar, 3.0, track.gamma_multiply(a));
-        if v > 0.0005 {
+        if awaiting {
+            p.rect_filled(bar, 3.0, pal.muted.gamma_multiply(a * 0.35));
+        } else if v > 0.0005 {
             let fill = Rect::from_min_size(bar.min, vec2((bar.width() * v).max(BAR_H), BAR_H));
             p.rect_filled(fill, 3.0, color.gamma_multiply(a));
         }

@@ -166,11 +166,29 @@ fn run(
                 });
                 tried || read
             };
+            // The last read failed, so the numbers shown are old: ask again sooner than the usual
+            // pace (the provider's own backoff still spaces the tries), and let Refresh through
+            // even though the old numbers count as data.
+            let failed = || {
+                shared
+                    .lock()
+                    .unwrap()
+                    .accounts
+                    .iter()
+                    .any(|a| a.key == src.key && a.error.is_some())
+            };
             if let Some(min) = src
                 .min_interval
                 .map(|own| interval(src.provider, own, chosen))
+                .map(|min| {
+                    if failed() {
+                        min.min(CLAUDE_FLOOR_SECS)
+                    } else {
+                        min
+                    }
+                })
                 && fresh(min)
-                && (!manual || has_data())
+                && (!manual || (has_data() && !failed()))
                 && !reset_passed()
             {
                 continue;
@@ -842,5 +860,40 @@ mod tests {
                 wait_for(&|| shown() == 1);
             }
         }
+    }
+
+    /// An account whose last read failed still holds its old numbers, but those are not a fresh
+    /// reading: the Refresh button reads it again at once, however recently it was tried.
+    #[test]
+    fn refresh_reads_an_account_whose_last_read_failed_even_if_tried_just_now() {
+        let answer = Arc::new(Mutex::new(Ok(())));
+        let reads = Arc::new(Mutex::new(0));
+        let mut src = source(false);
+        src.fetch = Arc::new({
+            let (answer, reads) = (answer.clone(), reads.clone());
+            move || {
+                *reads.lock().unwrap() += 1;
+                answer.lock().unwrap().clone().and_then(|()| ok())
+            }
+        });
+        // Short, so the test waits only until the first reading is old enough to be read again.
+        src.min_interval = Some(3);
+        let poller = Poller::start(
+            move || vec![src.clone()],
+            Duration::from_secs(3600),
+            eframe::egui::Context::default(),
+        );
+        let idle = || poller.shared.lock().unwrap().in_flight == 0;
+        let failed = || poller.shared.lock().unwrap().accounts[0].error.is_some();
+        wait_for(&|| *reads.lock().unwrap() == 1 && idle());
+        std::thread::sleep(Duration::from_millis(3200));
+        *answer.lock().unwrap() = Err("resposta inesperada".into());
+        poller.refresh();
+        wait_for(&|| failed() && idle());
+        // Just tried and failed: a click must not be swallowed as "read recently".
+        *answer.lock().unwrap() = Ok(());
+        poller.refresh();
+        wait_for(&|| !failed() && idle());
+        assert_eq!(*reads.lock().unwrap(), 3);
     }
 }

@@ -123,7 +123,8 @@ pub fn snapshot(accounts: &[Account], hidden: &[String]) -> Value {
                     "note_en": g.note.as_deref().map(|n| en.data(n)),
                     "message": g.tip,
                     "message_en": g.tip.as_deref().map(|n| en.data(n)),
-                    "windows": g.windows.iter().map(|w| json!({
+                    // A window awaiting a reading has no level to send.
+                    "windows": g.windows.iter().filter(|w| !w.awaiting).map(|w| json!({
                         "label": w.label,
                         "label_en": en.data(&w.label),
                         "remaining": w.remaining,

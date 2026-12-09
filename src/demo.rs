@@ -138,6 +138,8 @@ pub fn failed() -> Vec<Account> {
         if let Reading::Ok(groups) = &mut a.reading {
             match a.key.as_str() {
                 "antigravity" => groups[0].windows[0] = w("5 horas", 0.30, -60, 300),
+                // Its 5-hour window reset since the last reading: awaiting a reading.
+                "claude-1" => groups[0].windows[0] = w("5 horas", 0.30, -30, 300),
                 "cursor" => groups[0].windows[0] = w("Semanal", 0.40, -30, 10_080),
                 _ => {}
             }

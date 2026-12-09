@@ -60,7 +60,10 @@ const UNEXPECTED: &str = "resposta inesperada";
 /// app does not know, stay "unexpected answer".
 pub(super) const NO_FRESH: &str = "sem dados novos";
 
-/// Longest wait between reads of an account that keeps getting no fresh numbers.
+/// Shortest and longest wait between reads of an account that keeps getting no fresh numbers.
+/// The first miss is usually a one-off (a refused lookup that passes in seconds), so the first
+/// wait is short: 2, 4, 8, 16, then 30 minutes.
+const MIN_PAUSE: Duration = Duration::from_secs(2 * 60);
 const MAX_PAUSE: Duration = Duration::from_secs(30 * 60);
 
 /// Bumped by a manual refresh: pauses set before it no longer count.
@@ -73,8 +76,7 @@ pub fn lift_pauses() {
 
 /// Wait before reading again an account whose last reads left no fresh numbers. Each one costs a
 /// ~300 MB process and rotates one of Claude Code's `.claude.json` backups, and the refusal is
-/// the vendor's to lift. Doubles from twice the usual interval up to `MAX_PAUSE`; any other
-/// outcome clears it.
+/// the vendor's to lift. Doubles from `MIN_PAUSE` up to `MAX_PAUSE`; any other outcome clears it.
 #[derive(Default)]
 struct Pause {
     until: Option<DateTime<Utc>>,
@@ -91,9 +93,7 @@ impl Pause {
         if self.lifted != lifted {
             *self = Pause::default();
         }
-        self.wait = (self.wait * 2)
-            .max(Duration::from_secs(2 * MIN_INTERVAL_SECS))
-            .min(MAX_PAUSE);
+        self.wait = (self.wait * 2).max(MIN_PAUSE).min(MAX_PAUSE);
         self.until = chrono::Duration::from_std(self.wait).ok().map(|w| now + w);
         self.lifted = lifted;
     }
@@ -676,21 +676,27 @@ mod tests {
             assert_eq!(asked.len(), n);
         };
         refused(ask(t0), 2);
-        // First wait is twice the usual interval, no process in between.
-        refused(ask(min(12)), 0);
-        refused(ask(min(23)), 0);
-        refused(ask(min(25)), 2);
+        // The first wait is short, no process in between: one refused lookup often passes in
+        // seconds. Then 4, 8 and 16 minutes.
+        refused(ask(min(1)), 0);
+        refused(ask(min(3)), 2);
+        refused(ask(min(6)), 0);
+        refused(ask(min(8)), 2);
+        refused(ask(min(15)), 0);
+        refused(ask(min(17)), 2);
         // Then the cap.
-        refused(ask(min(54)), 0);
-        refused(ask(min(56)), 2);
+        refused(ask(min(32)), 0);
+        refused(ask(min(34)), 2);
+        refused(ask(min(63)), 0);
+        refused(ask(min(65)), 2);
         // The Refresh button lets the next read through.
-        refused(ask(min(60)), 0);
+        refused(ask(min(70)), 0);
         lift_pauses();
-        refused(ask(min(61)), 2);
+        refused(ask(min(71)), 2);
         // Numbers come back: the backoff is gone.
-        std::fs::write(&folder.state, state(min(90)).to_string()).unwrap();
-        assert!(ask(min(90)).0.is_ok());
-        assert_eq!(ask(min(91)).1, ["-p"]);
+        std::fs::write(&folder.state, state(min(120)).to_string()).unwrap();
+        assert!(ask(min(120)).0.is_ok());
+        assert_eq!(ask(min(121)).1, ["-p"]);
         let _ = std::fs::remove_file(&folder.state);
     }
 

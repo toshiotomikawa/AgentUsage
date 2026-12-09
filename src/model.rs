@@ -35,6 +35,9 @@ pub struct Window {
     pub resets_at: Option<DateTime<Utc>>,
     /// Full length of the window; enables the pace marker.
     pub length: Option<Duration>,
+    /// Reset since the last reading: a fresh window nobody has read yet, drawn as a placeholder
+    /// (full, with no percentage) until a read lands. Never stored or sent to the phone.
+    pub awaiting: bool,
 }
 
 impl Window {
@@ -48,6 +51,17 @@ impl Window {
             },
             resets_at: None,
             length: None,
+            awaiting: false,
+        }
+    }
+
+    /// This window as it stands after its reset: full, with no reset time, awaiting a reading.
+    fn after_reset(&self) -> Self {
+        Self {
+            remaining: 1.0,
+            resets_at: None,
+            awaiting: true,
+            ..self.clone()
         }
     }
 
@@ -166,18 +180,30 @@ pub fn age_note(read_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
     format!("há {age}")
 }
 
-/// The windows still worth showing from numbers read before: those that have not reset since.
-/// A reset window has a new quota nobody has read, so its old number would pass for the new
-/// one. A full window stays (it is full either way), and groups left empty go.
-fn without_reset(groups: &[Group], now: DateTime<Utc>) -> Vec<Group> {
+/// Numbers read before, as they stand now. A window that has not reset since keeps its number.
+/// One that has reset has a new quota nobody has read, so its old number must not pass for the
+/// new one, and it must not vanish either: it stays as a placeholder awaiting a reading. A full
+/// window stays as it is (it is full either way). A group with no window left unreset has
+/// nothing real to show and goes.
+fn after_reset(groups: &[Group], now: DateTime<Utc>) -> Vec<Group> {
     let current = |w: &Window| w.resets_at.is_none_or(|at| at > now) || w.idle(now);
     groups
         .iter()
+        .filter(|g| g.windows.iter().any(current))
         .map(|g| Group {
-            windows: g.windows.iter().filter(|w| current(w)).cloned().collect(),
+            windows: g
+                .windows
+                .iter()
+                .map(|w| {
+                    if current(w) {
+                        w.clone()
+                    } else {
+                        w.after_reset()
+                    }
+                })
+                .collect(),
             ..g.clone()
         })
-        .filter(|g| !g.windows.is_empty())
         .collect()
 }
 
@@ -239,9 +265,13 @@ fn worse<'a>(a: &'a Window, b: &'a Window, now: DateTime<Utc>) -> &'a Window {
 }
 
 impl Group {
-    /// This group's most urgent bar; `None` when it has no windows.
+    /// This group's most urgent bar; `None` when it has no windows. A window awaiting a reading
+    /// has no level yet, so it never counts.
     fn worst(&self, now: DateTime<Utc>) -> Option<&Window> {
-        self.windows.iter().reduce(|a, b| worse(a, b, now))
+        self.windows
+            .iter()
+            .filter(|w| !w.awaiting)
+            .reduce(|a, b| worse(a, b, now))
     }
 }
 
@@ -268,7 +298,8 @@ impl Account {
     /// rings match one set of bars. Two windows of one period in the group: the worse one.
     pub fn by_period(&self, now: DateTime<Utc>) -> [Option<&Window>; 3] {
         let mut out: [Option<&Window>; 3] = [None; 3];
-        for w in self.ring_group(now).into_iter().flat_map(|g| &g.windows) {
+        let windows = self.ring_group(now).into_iter().flat_map(|g| &g.windows);
+        for w in windows.filter(|w| !w.awaiting) {
             let i = w.period() as usize;
             out[i] = Some(out[i].map_or(w, |b| worse(w, b, now)));
         }
@@ -310,7 +341,7 @@ pub fn merge_claude(accounts: &[Account], now: DateTime<Utc>) -> Vec<Account> {
         if let Some(why) = a.error.clone() {
             // Old numbers kept through a failed read lose the windows that have reset since;
             // with none left there is nothing to show but the reason.
-            let current = without_reset(groups, now);
+            let current = after_reset(groups, now);
             if current.is_empty() {
                 a.reading = Reading::Unavailable(why);
                 a.error = None;
@@ -370,7 +401,7 @@ pub fn merge_claude(accounts: &[Account], now: DateTime<Utc>) -> Vec<Account> {
                         tip: None,
                     };
                 };
-                let windows: Vec<Window> = without_reset(groups, now)
+                let windows: Vec<Window> = after_reset(groups, now)
                     .into_iter()
                     .flat_map(|g| g.windows)
                     .collect();
@@ -726,15 +757,33 @@ mod fallback_tests {
     }
 
     #[test]
-    fn a_failed_read_keeps_the_numbers_minus_the_windows_that_reset() {
+    fn a_window_that_reset_stays_as_a_placeholder_awaiting_a_reading() {
         let now = Utc::now();
         let card = &merge_claude(&[failed(Provider::Antigravity, now)], now)[0];
-        // The reset 5 h window says nothing about now; the full one stays, it is full either way.
-        assert_eq!(labels(card), ["Gemini/Semanal", "Argon/5 horas"]);
-        assert!((card.windows().next().unwrap().remaining - 0.6).abs() < 1e-4);
+        // The reset 5 h window keeps its place, full and marked, with no reset time to count
+        // down to; the weekly one keeps its number; the already-full one is untouched.
+        assert_eq!(
+            labels(card),
+            ["Gemini/5 horas", "Gemini/Semanal", "Argon/5 horas"]
+        );
+        let ws: Vec<&Window> = card.windows().collect();
+        assert!(ws[0].awaiting && ws[0].remaining == 1.0 && ws[0].resets_at.is_none());
+        assert!(!ws[1].awaiting && (ws[1].remaining - 0.6).abs() < 1e-4);
+        assert!(!ws[2].awaiting);
         assert_eq!(card.error.as_deref(), Some("agy não respondeu"));
         assert_eq!(card.note.as_deref(), Some("há 3h 20m"));
         assert_eq!(card.fetched_at, Some(now - D::minutes(200)));
+    }
+
+    #[test]
+    fn a_window_awaiting_a_reading_never_counts_towards_the_rings() {
+        let now = Utc::now();
+        let card = &merge_claude(&[failed(Provider::Antigravity, now)], now)[0];
+        // Gemini is the urgent group (0.6 left against a full one), and its 5 h bar is awaiting:
+        // no hours ring, only the weekly one.
+        let rings = card.by_period(now);
+        assert!(rings[Period::Hours as usize].is_none());
+        assert!((rings[Period::Week as usize].unwrap().remaining - 0.6).abs() < 1e-4);
     }
 
     #[test]
@@ -777,8 +826,13 @@ mod fallback_tests {
         };
         let by_name = |n: &str| groups.iter().find(|g| g.name == n).unwrap();
         assert_eq!(by_name("b").note.as_deref(), Some("há 3h 20m"));
-        // Its reset window went, the weekly one stayed; the healthy account is untouched.
-        assert_eq!(by_name("b").windows.len(), 2);
+        // Its reset window stays as a placeholder, next to the weekly one and the full one; the
+        // healthy account is untouched.
+        assert_eq!(by_name("b").windows.len(), 3);
+        assert_eq!(
+            by_name("b").windows.iter().filter(|w| w.awaiting).count(),
+            1
+        );
         // The reason is on hover, as on the other cards.
         assert_eq!(by_name("b").tip.as_deref(), Some("agy não respondeu"));
         assert!(by_name("a").note.is_none() && by_name("a").tip.is_none());
@@ -816,7 +870,7 @@ mod fallback_tests {
             let card = &merge_claude(&[a], now)[0];
             assert_eq!(card.note.as_deref(), Some("há 3h 20m"), "{why}");
             // The numbers stay: they are the last the account gave.
-            assert_eq!(card.windows().count(), 2);
+            assert_eq!(card.windows().count(), 3);
         }
         let mut c = failed(Provider::Claude, now);
         c.error = Some("login expirado — entre de novo no Claude Code".into());
