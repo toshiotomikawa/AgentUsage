@@ -20,6 +20,7 @@ pub fn source() -> Source {
         optional: false,
         remember: false,
         account: None,
+        identity: None,
     }
 }
 
@@ -149,6 +150,7 @@ fn parse(usage: &Value, info: Result<Value, String>) -> Result<Fetched, String> 
     Ok(Fetched {
         groups: vec![Group {
             note: None,
+            tip: None,
             name: String::new(),
             windows,
         }],

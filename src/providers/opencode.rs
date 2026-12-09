@@ -18,6 +18,7 @@ pub fn source() -> Source {
         optional: false,
         remember: false,
         account: None,
+        identity: None,
     }
 }
 
@@ -153,6 +154,7 @@ fn fetch() -> Result<Fetched, String> {
         return Ok(Fetched {
             groups: vec![Group {
                 note: None,
+                tip: None,
                 name: String::new(),
                 windows,
             }],

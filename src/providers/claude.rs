@@ -184,6 +184,7 @@ pub fn sources(cfg: &Config) -> Vec<Source> {
                 // program twice, and it shows at once on launch.
                 remember: true,
                 account,
+                identity: None,
             }
         })
         .collect()
@@ -387,6 +388,7 @@ fn parse(state: &Value, now: DateTime<Utc>) -> Option<Fetched> {
     Some(Fetched {
         groups: vec![Group {
             note: None,
+            tip: None,
             name: String::new(),
             windows,
         }],

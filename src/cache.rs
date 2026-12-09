@@ -1,8 +1,10 @@
-//! Last good reading of slow sources (`Source::remember`), kept in
-//! `<local data dir>/agent-usage/cache/<key>.json`. Every copy of the app (the window and the
-//! background one) reads it: the card shows at once on launch, and a reading one copy made is
-//! reused by the others instead of asking the vendor again. A lease file lets only one copy
-//! read a source at a time. Only percentages, reset times, labels and the account name are stored.
+//! Last good reading of every source, kept in `<local data dir>/agent-usage/cache/<key>.json`.
+//! Every copy of the app (the window and the background one) reads it: the card shows at once
+//! on launch and keeps showing it when a read fails, and a reading one copy made is reused by
+//! the others instead of asking the vendor again (slow sources, `Source::remember`). A lease
+//! file lets only one copy read a slow source at a time. Only percentages, reset times, labels
+//! and the account name are stored, with a short fingerprint of the sign-in when the source can
+//! tell it before reading (Codex): a reading made under another sign-in is not shown.
 
 use crate::model::{Group, Window};
 use crate::providers::{parse_time, read_small};
@@ -10,9 +12,6 @@ use chrono::{DateTime, Duration as D, Utc};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
-
-/// Older readings are not worth showing, even for a few seconds.
-const MAX_AGE_HOURS: i64 = 12;
 
 fn path(key: &str) -> Option<PathBuf> {
     let safe: String = key
@@ -26,10 +25,24 @@ fn path(key: &str) -> Option<PathBuf> {
     })
 }
 
-/// Saved reading of `key`, unless it is too old or a window has reset since (stale numbers).
-pub fn load(key: &str) -> Option<Saved> {
+/// Saved reading of `key`, without the windows that have reset since it was read (their old
+/// numbers would pass for the new quota). `None` when nothing is left, or when it was read under
+/// another sign-in than `identity`. Tests never touch the user's own folder.
+pub fn load(key: &str, identity: Option<&str>) -> Option<Saved> {
+    if cfg!(test) {
+        return None;
+    }
     let text = read_small(&path(key)?)?;
-    decode(&serde_json::from_str(&text).ok()?, Utc::now())
+    decode(&serde_json::from_str(&text).ok()?, Utc::now(), identity)
+}
+
+/// Short fingerprint of a sign-in's id (FNV-1a, stable across versions), for `load` to compare.
+/// The id itself is never stored.
+pub fn fingerprint(id: &str) -> String {
+    let h = id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{:08x}", h >> 32)
 }
 
 /// A saved reading: groups, when it was read, and the account it belongs to.
@@ -37,8 +50,11 @@ pub type Saved = (Vec<Group>, DateTime<Utc>, Option<String>);
 
 /// Save `groups` for `key`. Written even when unchanged: the time it was read is what tells the
 /// other copies the reading is fresh.
-pub fn save(key: &str, groups: &[Group], account: Option<&str>) {
-    let body = encode(groups, account, Utc::now());
+pub fn save(key: &str, groups: &[Group], account: Option<&str>, identity: Option<&str>) {
+    if cfg!(test) {
+        return;
+    }
+    let body = encode(groups, account, identity, Utc::now());
     let Some(path) = path(key) else { return };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -47,14 +63,6 @@ pub fn save(key: &str, groups: &[Group], account: Option<&str>) {
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     if std::fs::write(&tmp, body.to_string()).is_ok() && std::fs::rename(&tmp, &path).is_err() {
         let _ = std::fs::remove_file(&tmp);
-    }
-}
-
-/// Drop any saved reading for `key` (for instance after a sign-out, so stale numbers do not
-/// come back on the next poll tick).
-pub fn clear(key: &str) {
-    if let Some(path) = path(key) {
-        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -98,10 +106,16 @@ pub fn lease(key: &str, ttl: Duration) -> Option<Lease> {
     None
 }
 
-fn encode(groups: &[Group], account: Option<&str>, now: DateTime<Utc>) -> Value {
+fn encode(
+    groups: &[Group],
+    account: Option<&str>,
+    identity: Option<&str>,
+    now: DateTime<Utc>,
+) -> Value {
     json!({
         "saved_at": now.to_rfc3339(),
         "account": account,
+        "identity": identity,
         "groups": groups.iter().map(|g| json!({
             "name": g.name,
             "windows": g.windows.iter().map(|w| json!({
@@ -114,9 +128,14 @@ fn encode(groups: &[Group], account: Option<&str>, now: DateTime<Utc>) -> Value 
     })
 }
 
-fn decode(v: &Value, now: DateTime<Utc>) -> Option<Saved> {
+fn decode(v: &Value, now: DateTime<Utc>, identity: Option<&str>) -> Option<Saved> {
     let saved = parse_time(v.get("saved_at")?)?;
-    if now - saved > D::hours(MAX_AGE_HOURS) || saved > now + D::minutes(5) {
+    if saved > now + D::minutes(5) {
+        return None;
+    }
+    // Known sign-in now: only a reading made under the same one counts (an older file that
+    // recorded none is not trusted).
+    if identity.is_some() && v.get("identity").and_then(Value::as_str) != identity {
         return None;
     }
     let mut groups = Vec::new();
@@ -128,20 +147,23 @@ fn decode(v: &Value, now: DateTime<Utc>) -> Option<Saved> {
                 w.get("remaining")?.as_f64()? as f32,
             )
             .resets(w.get("resets_at").and_then(parse_time));
-            if win.resets_at.is_some_and(|t| t <= now) {
-                return None;
-            }
             win.length = w
                 .get("length_secs")
                 .and_then(Value::as_u64)
                 .map(Duration::from_secs);
-            windows.push(win);
+            // A full window stays (it is full either way); the others have a new quota.
+            if win.resets_at.is_none_or(|t| t > now) || win.idle(now) {
+                windows.push(win);
+            }
         }
-        groups.push(Group {
-            note: None,
-            name: g.get("name")?.as_str()?.to_string(),
-            windows,
-        });
+        if !windows.is_empty() {
+            groups.push(Group {
+                note: None,
+                tip: None,
+                name: g.get("name")?.as_str()?.to_string(),
+                windows,
+            });
+        }
     }
     let account = v.get("account").and_then(Value::as_str).map(str::to_string);
     (!groups.is_empty()).then_some((groups, saved, account))
@@ -154,6 +176,7 @@ mod tests {
     fn groups(now: DateTime<Utc>) -> Vec<Group> {
         vec![Group {
             note: None,
+            tip: None,
             name: "Gemini".into(),
             windows: vec![
                 Window::new("5 horas", 0.67)
@@ -166,7 +189,8 @@ mod tests {
     #[test]
     fn round_trip() {
         let now = Utc::now();
-        let (g, saved, account) = decode(&encode(&groups(now), Some("ana"), now), now).unwrap();
+        let (g, saved, account) =
+            decode(&encode(&groups(now), Some("ana"), None, now), now, None).unwrap();
         assert_eq!(account.as_deref(), Some("ana"));
         assert_eq!(g[0].name, "Gemini");
         assert!((g[0].windows[0].remaining - 0.67).abs() < 1e-4);
@@ -187,13 +211,52 @@ mod tests {
     }
 
     #[test]
-    fn stale_readings_are_dropped() {
+    fn an_old_reading_is_kept_minus_the_windows_that_reset() {
         let now = Utc::now();
-        let v = encode(&groups(now), None, now);
-        // Too old.
-        assert!(decode(&v, now + D::hours(13)).is_none());
-        // A window reset since it was saved.
-        assert!(decode(&v, now + D::hours(3)).is_none());
-        assert!(decode(&v, now + D::hours(1)).is_some());
+        let mut two = groups(now);
+        two[0].windows.push(
+            Window::new("Semanal", 0.4)
+                .resets(Some(now + D::days(3)))
+                .length_mins(10_080),
+        );
+        let v = encode(&two, Some("ana"), None, now);
+        // Days later the 5 h window has reset; the weekly one has not.
+        let (g, saved, who) = decode(&v, now + D::hours(40), None).unwrap();
+        assert_eq!(g[0].windows.len(), 1);
+        assert_eq!(g[0].windows[0].label, "Semanal");
+        assert_eq!(saved.timestamp(), now.timestamp());
+        assert_eq!(who.as_deref(), Some("ana"));
+        // Nothing left once every window has reset, and a clock set far back is refused.
+        assert!(decode(&v, now + D::days(4), None).is_none());
+        assert!(decode(&v, now - D::hours(1), None).is_none());
+        // A window that was full stays through its reset: it is full either way.
+        let full = vec![Group {
+            note: None,
+            tip: None,
+            name: "Argon".into(),
+            windows: vec![
+                Window::new("5 horas", 1.0)
+                    .resets(Some(now + D::hours(5)))
+                    .length_mins(300),
+            ],
+        }];
+        let (g, ..) = decode(&encode(&full, None, None, now), now + D::hours(9), None).unwrap();
+        assert_eq!(g[0].windows.len(), 1);
+    }
+
+    #[test]
+    fn a_reading_made_under_another_sign_in_is_not_shown() {
+        let now = Utc::now();
+        let mine = fingerprint("acct-a");
+        let v = encode(&groups(now), None, Some(&mine), now);
+        assert!(decode(&v, now, Some(&mine)).is_some());
+        assert!(decode(&v, now, Some(&fingerprint("acct-b"))).is_none());
+        // A source that cannot tell its sign-in before reading accepts any reading.
+        assert!(decode(&v, now, None).is_some());
+        // An older file with no fingerprint is not trusted once the sign-in is known.
+        let old = encode(&groups(now), None, None, now);
+        assert!(decode(&old, now, Some(&mine)).is_none());
+        // The id itself is not in the file.
+        assert!(!v.to_string().contains("acct-a"));
     }
 }

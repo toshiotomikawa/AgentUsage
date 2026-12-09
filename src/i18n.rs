@@ -112,6 +112,10 @@ fn translate_part(part: &str) -> String {
     if let Some(code) = part.strip_prefix("serviço respondeu ") {
         return format!("service answered {code}");
     }
+    // "há 3h 20m": how old a reading is.
+    if let Some(age) = part.strip_prefix("há ") {
+        return format!("{age} ago");
+    }
     let lower = part.to_lowercase();
     let Some((_, en)) = DATA.iter().find(|(pt, _)| pt.to_lowercase() == lower) else {
         return part.to_string();
@@ -144,6 +148,9 @@ mod tests {
             "login expired — sign in to Claude Code again"
         );
         assert_eq!(Lang::En.data("sem dados novos"), "no fresh data");
+        assert_eq!(Lang::En.data("há 3h 20m"), "3h 20m ago");
+        assert_eq!(Lang::En.data("há 15 min"), "15 min ago");
+        assert_eq!(Lang::Pt.data("há 3h 20m"), "há 3h 20m");
         assert_eq!(
             Lang::En.data("sem login — entre no agy"),
             "not signed in — sign in with agy"

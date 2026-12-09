@@ -76,16 +76,13 @@ pub fn source() -> Source {
     Source {
         key: "antigravity".into(),
         provider: Provider::Antigravity,
-        fetch: Arc::new(move || {
-            fetch_with(&backoff, Instant::now, run_usage, || {
-                crate::cache::clear("antigravity")
-            })
-        }),
+        fetch: Arc::new(move || fetch_with(&backoff, Instant::now, run_usage)),
         min_interval: Some(MIN_INTERVAL_SECS),
         optional: false,
         // agy takes a few seconds to answer: show its last reading at once on launch.
         remember: true,
         account: None,
+        identity: None,
     }
 }
 
@@ -93,7 +90,6 @@ fn fetch_with(
     backoff: &Mutex<AuthBackoff>,
     now: impl Fn() -> Instant,
     runner: impl FnOnce() -> Result<String, UsageError>,
-    on_signed_out: impl FnOnce(),
 ) -> Result<Fetched, String> {
     if backoff.lock().unwrap().is_active(now()) {
         return Err(NOT_SIGNED_IN.into());
@@ -102,7 +98,6 @@ fn fetch_with(
         Ok(out) => out,
         Err(UsageError::AuthRequired) => {
             backoff.lock().unwrap().record_signed_out(now());
-            on_signed_out();
             return Err(NOT_SIGNED_IN.into());
         }
         Err(UsageError::NotFound) => return Err("agy não encontrado".into()),
@@ -294,6 +289,7 @@ pub(crate) fn parse(v: &Value) -> Vec<Group> {
         windows.sort_by_key(|w| w.length.map(|d| d.as_secs()).unwrap_or(u64::MAX));
         out.push(Group {
             note: None,
+            tip: None,
             name: short_group(name),
             windows,
         });
@@ -332,7 +328,7 @@ mod tests {
         // SAFETY: an ignored test, run on its own.
         unsafe { std::env::set_var("AGY_CLI_DISABLE_AUTO_UPDATE", "true") };
         let backoff = Mutex::new(AuthBackoff::default());
-        let f = fetch_with(&backoff, Instant::now, run_usage, || {}).unwrap();
+        let f = fetch_with(&backoff, Instant::now, run_usage).unwrap();
         assert!(!f.groups.is_empty());
     }
 
@@ -475,9 +471,8 @@ mod tests {
         let backoff = Mutex::new(AuthBackoff::default());
         let clock = Cell::new(Instant::now());
         let calls = Cell::new(0usize);
-        let cleared = Cell::new(0usize);
 
-        // First poll: signed out -> sets backoff, clears stale cache, returns sign-in message.
+        // First poll: signed out -> sets backoff, returns sign-in message.
         let err = fetch_with(
             &backoff,
             || clock.get(),
@@ -485,14 +480,12 @@ mod tests {
                 calls.set(calls.get() + 1);
                 Err(UsageError::AuthRequired)
             },
-            || cleared.set(cleared.get() + 1),
         )
         .err()
         .unwrap();
         assert_eq!(err, NOT_SIGNED_IN);
         assert!(!crate::providers::is_transient(&err));
         assert_eq!(calls.get(), 1);
-        assert_eq!(cleared.get(), 1);
 
         // One minute later: still in backoff -> returns sign-in message without invoking agy.
         clock.set(clock.get() + Duration::from_secs(60));
@@ -503,7 +496,6 @@ mod tests {
                 calls.set(calls.get() + 1);
                 Ok(SAMPLE_JSON.into())
             },
-            || cleared.set(cleared.get() + 1),
         )
         .err()
         .unwrap();
@@ -520,7 +512,6 @@ mod tests {
                 calls.set(calls.get() + 1);
                 Ok(SAMPLE_JSON.into())
             },
-            || cleared.set(cleared.get() + 1),
         )
         .unwrap();
         assert_eq!(ok.groups.len(), 3);

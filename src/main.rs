@@ -31,6 +31,8 @@ use std::time::Duration;
 
 struct Args {
     demo: bool,
+    /// With `--demo`: the latest read of two accounts failed.
+    failed: bool,
     theme: Option<ThemeMode>,
     lang: Option<i18n::Lang>,
     screenshot: Option<PathBuf>,
@@ -42,6 +44,7 @@ struct Args {
 fn parse_args() -> Args {
     let mut args = Args {
         demo: false,
+        failed: false,
         theme: None,
         lang: None,
         screenshot: None,
@@ -52,6 +55,7 @@ fn parse_args() -> Args {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--demo" => args.demo = true,
+            "--failed" => args.failed = true,
             #[cfg(windows)]
             autostart::TRAY_ARG => args.tray = true,
             "--light" => args.theme = Some(ThemeMode::Light),
@@ -103,7 +107,11 @@ impl App {
         let cfg = config::Config::load();
         let refresh_every = cfg.refresh_secs.max(15);
         let data = if args.demo {
-            Data::Demo(demo::accounts())
+            Data::Demo(if args.failed {
+                demo::failed()
+            } else {
+                demo::accounts()
+            })
         } else {
             let port = cfg.share_port;
             let poller = poller::Poller::start(
@@ -345,6 +353,45 @@ impl eframe::App for App {
     }
 }
 
+/// A point well inside the first monitor that is not the main one (right of it, else left of it),
+/// or `None` with a single monitor.
+#[cfg(windows)]
+fn second_monitor_origin() -> Option<[f32; 2]> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
+    // SAFETY: plain queries with no pointers.
+    let (primary_w, left, top, width) = unsafe {
+        (
+            GetSystemMetrics(SM_CXSCREEN),
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+        )
+    };
+    second_origin(primary_w, left, top, width)
+}
+
+#[cfg(not(windows))]
+fn second_monitor_origin() -> Option<[f32; 2]> {
+    None
+}
+
+/// The main monitor starts at x 0; the virtual screen spans `left` to `left + width`. Anything
+/// past the main monitor's right edge, or left of 0, is another monitor.
+#[cfg(any(windows, test))]
+fn second_origin(primary_w: i32, left: i32, top: i32, width: i32) -> Option<[f32; 2]> {
+    const INSET: i32 = 200;
+    let x = if left + width > primary_w {
+        primary_w + INSET
+    } else if left < 0 {
+        left + INSET
+    } else {
+        return None;
+    };
+    Some([x as f32, (top + 100) as f32])
+}
+
 fn window_icon() -> egui::IconData {
     let img = image::load_from_memory(icons::APP_ICON)
         .map(|i| i.resize(128, 128, image::imageops::FilterType::Lanczos3))
@@ -403,16 +450,26 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     update::clean_up();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(chrome::WINDOW_TITLE)
+        .with_app_id("agent-usage")
+        .with_inner_size(args.size)
+        .with_min_inner_size([400.0, 460.0])
+        .with_decorations(false)
+        // A start at sign-in waits in the tray (see `tray::start_hidden`).
+        .with_visible(!args.tray)
+        .with_icon(window_icon());
+    // eframe shows the window whatever the viewport says, so a screenshot run (a test, not
+    // something to look at) opens it without taking focus, on a monitor that is not the main
+    // one when there is one: it never lands in front of the user's work.
+    if args.screenshot.is_some() {
+        viewport = viewport.with_active(false);
+        if let Some(at) = second_monitor_origin() {
+            viewport = viewport.with_position(at);
+        }
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(chrome::WINDOW_TITLE)
-            .with_app_id("agent-usage")
-            .with_inner_size(args.size)
-            .with_min_inner_size([400.0, 460.0])
-            .with_decorations(false)
-            // A start at sign-in waits in the tray (see `tray::start_hidden`).
-            .with_visible(!args.tray)
-            .with_icon(window_icon()),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -420,4 +477,19 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc, args)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::second_origin;
+
+    #[test]
+    fn a_screenshot_goes_to_a_monitor_that_is_not_the_main_one() {
+        // A second monitor to the right of a 1920 wide main one.
+        assert_eq!(second_origin(1920, 0, 0, 3840), Some([2120.0, 100.0]));
+        // One to the left of the main monitor: the virtual screen starts at a negative x.
+        assert_eq!(second_origin(2560, -1920, 0, 4480), Some([-1720.0, 100.0]));
+        // One monitor: nowhere else to go, the window opens where it opens.
+        assert_eq!(second_origin(1920, 0, 0, 1920), None);
+    }
 }

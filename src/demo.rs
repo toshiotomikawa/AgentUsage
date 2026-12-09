@@ -12,6 +12,7 @@ fn w(label: &str, remaining: f32, resets_in_mins: i64, len_mins: u64) -> Window 
 fn one(windows: Vec<Window>) -> Reading {
     Reading::Ok(vec![Group {
         note: None,
+        tip: None,
         name: String::new(),
         windows,
     }])
@@ -26,6 +27,8 @@ pub fn accounts() -> Vec<Account> {
         reading,
         // Never read, so a demo left open does not turn outdated.
         fetched_at: None,
+        error: None,
+        note: None,
     };
     vec![
         acc(
@@ -85,6 +88,7 @@ pub fn accounts() -> Vec<Account> {
             Reading::Ok(vec![
                 Group {
                     note: None,
+                    tip: None,
                     name: "Gemini".into(),
                     windows: vec![
                         w("5 horas", 0.99, 297, 300),
@@ -93,6 +97,7 @@ pub fn accounts() -> Vec<Account> {
                 },
                 Group {
                     note: None,
+                    tip: None,
                     name: "Claude & GPT".into(),
                     windows: vec![
                         w("5 horas", 1.0, 300, 300),
@@ -101,10 +106,42 @@ pub fn accounts() -> Vec<Account> {
                 },
                 Group {
                     note: None,
+                    tip: None,
                     name: "Gemini 4 Argon".into(),
                     windows: vec![w("Semanal", 0.87, 5 * 1440 + 6 * 60, 10_080)],
                 },
             ]),
         ),
     ]
+}
+
+/// The demo as it looks when readings are not fresh (`--demo --failed`): Antigravity is signed
+/// out and a Claude account and Cursor failed to read, all last read 3 h 20 min ago (a 5-hour
+/// window of Antigravity and Cursor's only window have reset since); OpenCode was read 40 min ago
+/// and no read has failed yet.
+pub fn failed() -> Vec<Account> {
+    let read = Utc::now() - Duration::minutes(200);
+    let mut out = accounts();
+    for a in &mut out {
+        let why = match a.key.as_str() {
+            "antigravity" => "sem login — entre no agy",
+            "claude-1" => "claude não respondeu",
+            "cursor" => "sem conexão",
+            "opencode" => {
+                a.fetched_at = Some(Utc::now() - Duration::minutes(40));
+                continue;
+            }
+            _ => continue,
+        };
+        a.fetched_at = Some(read);
+        a.error = Some(why.into());
+        if let Reading::Ok(groups) = &mut a.reading {
+            match a.key.as_str() {
+                "antigravity" => groups[0].windows[0] = w("5 horas", 0.30, -60, 300),
+                "cursor" => groups[0].windows[0] = w("Semanal", 0.40, -30, 10_080),
+                _ => {}
+            }
+        }
+    }
+    out
 }

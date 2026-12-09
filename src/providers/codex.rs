@@ -21,6 +21,13 @@ pub fn source() -> Source {
         optional: false,
         remember: false,
         account: None,
+        // The ChatGPT account id in the sign-in file, so a reading made under another account
+        // is not shown after a switch.
+        identity: read_json(&home().join("auth.json")).ok().and_then(|a| {
+            a.pointer("/tokens/account_id")
+                .and_then(Value::as_str)
+                .map(crate::cache::fingerprint)
+        }),
     }
 }
 
@@ -86,6 +93,7 @@ fn fetch() -> Result<Fetched, String> {
     Ok(Fetched {
         groups: vec![Group {
             note: None,
+            tip: None,
             name: String::new(),
             windows,
         }],

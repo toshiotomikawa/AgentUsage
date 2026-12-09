@@ -1099,6 +1099,27 @@ impl Dashboard {
                     ));
                 }
                 let mut y = body_top;
+                // Numbers that are not fresh: how old they are, and why on hover.
+                if let Some(note) = &acc.note {
+                    p.text(
+                        pos2(inner.left(), y),
+                        Align2::LEFT_TOP,
+                        capitalize(&lang.data(note)),
+                        FontId::proportional(12.5),
+                        pal.status(Status::Warning).gamma_multiply(a),
+                    );
+                    let line =
+                        Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), NOTE_H));
+                    let hit = ui.interact(
+                        line,
+                        ui.scope_id().with(("failed", &acc.key)),
+                        Sense::hover(),
+                    );
+                    if let Some(reason) = &acc.error {
+                        hit.on_hover_text(capitalize(&lang.data(reason)));
+                    }
+                    y += NOTE_H;
+                }
                 let many = groups.len() > 1;
                 let mut row_i = 0;
                 for (gi, g) in groups.iter().enumerate() {
@@ -1113,6 +1134,16 @@ impl Dashboard {
                         y += m.group;
                     }
                     if let Some(note) = &g.note {
+                        let line =
+                            Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), NOTE_H));
+                        if let Some(tip) = &g.tip {
+                            ui.interact(
+                                line,
+                                ui.scope_id().with(("note", &acc.key, gi)),
+                                Sense::hover(),
+                            )
+                            .on_hover_text(capitalize(&lang.data(tip)));
+                        }
                         p.text(
                             pos2(inner.left(), y),
                             Align2::LEFT_TOP,
@@ -1499,7 +1530,9 @@ fn card_height(a: &Account, m: &Metrics) -> f32 {
             } else {
                 0.0
             };
-            let notes = groups.iter().filter(|g| g.note.is_some()).count() as f32 * NOTE_H;
+            let notes = (groups.iter().filter(|g| g.note.is_some()).count()
+                + usize::from(a.note.is_some())) as f32
+                * NOTE_H;
             // The last row's bar ends 28 px into it.
             rows.saturating_sub(1) as f32 * m.row
                 + if rows > 0 { 28.0 } else { 0.0 }

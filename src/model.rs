@@ -117,6 +117,8 @@ pub struct Group {
     /// A line under the group's name: why it has no windows (a Claude account that cannot be
     /// read right now), or that its numbers are old.
     pub note: Option<String>,
+    /// Shown on hover of the note: why the read behind these numbers failed.
+    pub tip: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -136,7 +138,47 @@ pub struct Account {
     /// Email local part; shown only when the provider has more than one account.
     pub account: Option<String>,
     pub reading: Reading,
+    /// When `reading` was last read well.
     pub fetched_at: Option<DateTime<Utc>>,
+    /// Why the latest read failed, while `reading` still holds the last good one.
+    pub error: Option<String>,
+    /// The line under the card's header when its numbers are not fresh: how old they are, and
+    /// why (set by `merge_claude`, never stored).
+    pub note: Option<String>,
+}
+
+/// A reading this old shows its age even before a read has failed (a launch that starts from the
+/// stored one, a read slower than usual).
+pub const OLD_SECS: i64 = 15 * 60;
+
+/// The line said above numbers that are not fresh: only how old they are, as "há 5 min",
+/// "há 3h 20m" or "há 2d 4h". Why the latest read failed, if it did, is for the hover.
+pub fn age_note(read_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
+    let mins = read_at.map_or(0, |t| (now - t).num_minutes().max(1));
+    let (h, d) = (mins / 60, mins / 1440);
+    let age = if d >= 1 {
+        format!("{d}d {}h", h % 24)
+    } else if h >= 1 {
+        format!("{h}h {}m", mins % 60)
+    } else {
+        format!("{mins} min")
+    };
+    format!("há {age}")
+}
+
+/// The windows still worth showing from numbers read before: those that have not reset since.
+/// A reset window has a new quota nobody has read, so its old number would pass for the new
+/// one. A full window stays (it is full either way), and groups left empty go.
+fn without_reset(groups: &[Group], now: DateTime<Utc>) -> Vec<Group> {
+    let current = |w: &Window| w.resets_at.is_none_or(|at| at > now) || w.idle(now);
+    groups
+        .iter()
+        .map(|g| Group {
+            windows: g.windows.iter().filter(|w| current(w)).cloned().collect(),
+            ..g.clone()
+        })
+        .filter(|g| !g.windows.is_empty())
+        .collect()
 }
 
 impl Account {
@@ -261,6 +303,28 @@ pub fn merge_claude(accounts: &[Account], now: DateTime<Utc>) -> Vec<Account> {
         .iter()
         .partition(|a| a.provider == Provider::Claude);
     let mut out: Vec<Account> = out.drain(..).cloned().collect();
+    for a in &mut out {
+        let Reading::Ok(groups) = &a.reading else {
+            continue;
+        };
+        if let Some(why) = a.error.clone() {
+            // Old numbers kept through a failed read lose the windows that have reset since;
+            // with none left there is nothing to show but the reason.
+            let current = without_reset(groups, now);
+            if current.is_empty() {
+                a.reading = Reading::Unavailable(why);
+                a.error = None;
+            } else {
+                a.reading = Reading::Ok(current);
+                a.note = Some(age_note(a.fetched_at, now));
+            }
+        } else if a
+            .fetched_at
+            .is_some_and(|t| (now - t).num_seconds() >= OLD_SECS)
+        {
+            a.note = Some(age_note(a.fetched_at, now));
+        }
+    }
     if claude.is_empty() {
         return out;
     }
@@ -296,15 +360,40 @@ pub fn merge_claude(accounts: &[Account], now: DateTime<Utc>) -> Vec<Account> {
         let single = ok.len() == 1 && down.is_empty();
         let mut groups: Vec<Group> = ok
             .iter()
-            .map(|(name, a, groups)| Group {
-                name: if single { String::new() } else { name.clone() },
-                windows: groups.iter().flat_map(|g| g.windows.clone()).collect(),
-                note: stale(a).then(|| STALE.to_string()),
+            .map(|(name, a, groups)| {
+                let name = if single { String::new() } else { name.clone() };
+                let Some(why) = &a.error else {
+                    return Group {
+                        name,
+                        windows: groups.iter().flat_map(|g| g.windows.clone()).collect(),
+                        note: stale(a).then(|| STALE.to_string()),
+                        tip: None,
+                    };
+                };
+                let windows: Vec<Window> = without_reset(groups, now)
+                    .into_iter()
+                    .flat_map(|g| g.windows)
+                    .collect();
+                // Every window has reset: nothing to show but the reason.
+                let gone = windows.is_empty();
+                Group {
+                    name,
+                    note: Some(if gone {
+                        why.clone()
+                    } else {
+                        age_note(a.fetched_at, now)
+                    }),
+                    // The reason is the note itself when every window is gone, and still the hover and
+                    // the phone's `message`: a failed group is one that has a tip.
+                    tip: Some(why.clone()),
+                    windows,
+                }
             })
             .chain(down.into_iter().map(|(name, reason)| Group {
                 name,
                 windows: Vec::new(),
                 note: Some(reason),
+                tip: None,
             }))
             .collect();
         groups.sort_by_key(|g| g.name.to_lowercase());
@@ -327,6 +416,8 @@ pub fn merge_claude(accounts: &[Account], now: DateTime<Utc>) -> Vec<Account> {
         account: None,
         reading,
         fetched_at: ok.iter().filter_map(|(_, a, _)| a.fetched_at).max(),
+        error: None,
+        note: None,
     });
     out
 }
@@ -399,10 +490,13 @@ mod limit_tests {
             account: Some(name.into()),
             reading: Reading::Ok(vec![Group {
                 note: None,
+                tip: None,
                 name: String::new(),
                 windows: vec![Window::new("5 horas", rem).length_mins(300)],
             }]),
             fetched_at: DateTime::from_timestamp(at, 0),
+            error: None,
+            note: None,
         }
     }
 
@@ -464,6 +558,7 @@ mod limit_tests {
                     .into_iter()
                     .map(|(name, windows)| Group {
                         note: None,
+                        tip: None,
                         name: name.into(),
                         windows,
                     })
@@ -575,5 +670,187 @@ mod limit_tests {
         assert_eq!(Window::new("x", 0.10).status(now), Status::Warning);
         assert_eq!(Window::new("x", 0.099).status(now), Status::Critical);
         assert_eq!(Window::new("x", 0.004).status(now), Status::Empty);
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    use chrono::Duration as D;
+
+    fn win(label: &str, rem: f32, resets: DateTime<Utc>, mins: u64) -> Window {
+        Window::new(label, rem)
+            .resets(Some(resets))
+            .length_mins(mins)
+    }
+
+    /// A card whose last good read was 3 h 20 min ago and whose latest read failed: a 5 h window
+    /// that reset an hour ago, a weekly one still counting, and an untouched Argon window.
+    fn failed(provider: Provider, now: DateTime<Utc>) -> Account {
+        Account {
+            key: "k".into(),
+            provider,
+            title: None,
+            account: Some("a".into()),
+            reading: Reading::Ok(vec![
+                Group {
+                    note: None,
+                    tip: None,
+                    name: "Gemini".into(),
+                    windows: vec![
+                        win("5 horas", 0.2, now - D::minutes(60), 300),
+                        win("Semanal", 0.6, now + D::days(2), 10_080),
+                    ],
+                },
+                Group {
+                    note: None,
+                    tip: None,
+                    name: "Argon".into(),
+                    windows: vec![win("5 horas", 1.0, now - D::minutes(60), 300)],
+                },
+            ]),
+            fetched_at: Some(now - D::minutes(200)),
+            error: Some("agy não respondeu".into()),
+            note: None,
+        }
+    }
+
+    fn labels(a: &Account) -> Vec<String> {
+        let Reading::Ok(groups) = &a.reading else {
+            panic!("keeps its numbers")
+        };
+        groups
+            .iter()
+            .flat_map(|g| g.windows.iter().map(|w| format!("{}/{}", g.name, w.label)))
+            .collect()
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_numbers_minus_the_windows_that_reset() {
+        let now = Utc::now();
+        let card = &merge_claude(&[failed(Provider::Antigravity, now)], now)[0];
+        // The reset 5 h window says nothing about now; the full one stays, it is full either way.
+        assert_eq!(labels(card), ["Gemini/Semanal", "Argon/5 horas"]);
+        assert!((card.windows().next().unwrap().remaining - 0.6).abs() < 1e-4);
+        assert_eq!(card.error.as_deref(), Some("agy não respondeu"));
+        assert_eq!(card.note.as_deref(), Some("há 3h 20m"));
+        assert_eq!(card.fetched_at, Some(now - D::minutes(200)));
+    }
+
+    #[test]
+    fn a_good_read_is_shown_as_it_came_even_just_after_a_reset() {
+        let now = Utc::now();
+        let mut a = failed(Provider::Antigravity, now);
+        a.error = None;
+        // Its re-read is already under way; nothing is hidden meanwhile.
+        let card = &merge_claude(&[a], now)[0];
+        assert_eq!(card.windows().count(), 3);
+    }
+
+    #[test]
+    fn nothing_left_after_a_long_failure_shows_the_reason_not_an_empty_card() {
+        let now = Utc::now();
+        let mut a = failed(Provider::Codex, now);
+        a.fetched_at = Some(now - D::days(9));
+        let Reading::Ok(groups) = &mut a.reading else {
+            panic!()
+        };
+        groups.truncate(1);
+        groups[0].windows.truncate(1);
+        let card = &merge_claude(&[a], now)[0];
+        assert!(matches!(&card.reading, Reading::Unavailable(r) if r == "agy não respondeu"));
+        assert!(card.note.is_none());
+    }
+
+    #[test]
+    fn a_failed_claude_account_says_so_above_its_numbers() {
+        let now = Utc::now();
+        let mut b = failed(Provider::Claude, now);
+        b.key = "b".into();
+        b.account = Some("b".into());
+        let mut ok = failed(Provider::Claude, now);
+        ok.key = "ok".into();
+        ok.error = None;
+        ok.fetched_at = Some(now - D::minutes(1));
+        let Reading::Ok(groups) = &merge_claude(&[b, ok], now)[0].reading else {
+            panic!()
+        };
+        let by_name = |n: &str| groups.iter().find(|g| g.name == n).unwrap();
+        assert_eq!(by_name("b").note.as_deref(), Some("há 3h 20m"));
+        // Its reset window went, the weekly one stayed; the healthy account is untouched.
+        assert_eq!(by_name("b").windows.len(), 2);
+        // The reason is on hover, as on the other cards.
+        assert_eq!(by_name("b").tip.as_deref(), Some("agy não respondeu"));
+        assert!(by_name("a").note.is_none() && by_name("a").tip.is_none());
+        assert_eq!(by_name("a").windows.len(), 3);
+    }
+
+    #[test]
+    fn a_claude_account_whose_windows_all_reset_shows_the_reason() {
+        let now = Utc::now();
+        let mut b = failed(Provider::Claude, now);
+        b.reading = Reading::Ok(vec![Group {
+            note: None,
+            tip: None,
+            name: "x".into(),
+            windows: vec![win("5 horas", 0.2, now - D::minutes(60), 300)],
+        }]);
+        let Reading::Ok(groups) = &merge_claude(&[b], now)[0].reading else {
+            panic!()
+        };
+        assert!(groups[0].windows.is_empty());
+        assert_eq!(groups[0].note.as_deref(), Some("agy não respondeu"));
+        assert_eq!(groups[0].tip.as_deref(), Some("agy não respondeu"));
+    }
+
+    #[test]
+    fn a_sign_out_shows_the_age_only_and_the_reason_on_hover() {
+        let now = Utc::now();
+        for why in [
+            "sem login — entre no agy",
+            "login expirado — entre de novo no Claude Code",
+            "sem login do ChatGPT",
+        ] {
+            let mut a = failed(Provider::Antigravity, now);
+            a.error = Some(why.into());
+            let card = &merge_claude(&[a], now)[0];
+            assert_eq!(card.note.as_deref(), Some("há 3h 20m"), "{why}");
+            // The numbers stay: they are the last the account gave.
+            assert_eq!(card.windows().count(), 2);
+        }
+        let mut c = failed(Provider::Claude, now);
+        c.error = Some("login expirado — entre de novo no Claude Code".into());
+        let Reading::Ok(groups) = &merge_claude(&[c], now)[0].reading else {
+            panic!()
+        };
+        assert_eq!(groups[0].note.as_deref(), Some("há 3h 20m"));
+    }
+
+    #[test]
+    fn old_numbers_show_their_age_before_any_read_has_failed() {
+        let now = Utc::now();
+        let mut a = failed(Provider::Codex, now);
+        a.error = None;
+        a.fetched_at = Some(now - D::minutes(OLD_SECS / 60 - 1));
+        assert!(merge_claude(&[a.clone()], now)[0].note.is_none());
+        a.fetched_at = Some(now - D::minutes(OLD_SECS / 60));
+        let card = &merge_claude(&[a.clone()], now)[0];
+        assert_eq!(card.note.as_deref(), Some("há 15 min"));
+        // Nothing hidden: this is a launch from the stored reading, not a failure.
+        assert_eq!(card.windows().count(), 3);
+        assert!(card.error.is_none());
+        // Claude has its own, longer rule.
+        a.provider = Provider::Claude;
+        assert!(merge_claude(&[a], now)[0].note.is_none());
+    }
+
+    #[test]
+    fn the_age_reads_in_the_largest_two_units() {
+        let now = Utc::now();
+        let age = |secs: i64| age_note(Some(now - D::seconds(secs)), now);
+        assert_eq!(age(10), "há 1 min");
+        assert_eq!(age(7 * 60), "há 7 min");
+        assert_eq!(age(3 * 3600 + 20 * 60), "há 3h 20m");
+        assert_eq!(age(2 * 86_400 + 4 * 3600 + 59), "há 2d 4h");
     }
 }

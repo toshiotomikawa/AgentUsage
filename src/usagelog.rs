@@ -169,6 +169,7 @@ mod tests {
         Fetched {
             groups: vec![Group {
                 note: None,
+                tip: None,
                 name: "Claude".into(),
                 windows: vec![
                     Window::new("5 horas", left)

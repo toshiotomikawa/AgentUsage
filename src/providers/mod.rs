@@ -39,6 +39,9 @@ pub struct Source {
     pub remember: bool,
     /// Account label known before any fetch (shown even when the fetch fails).
     pub account: Option<String>,
+    /// Fingerprint of the sign-in, when it can be told before reading: a stored reading made
+    /// under another one is not shown (`cache::fingerprint`).
+    pub identity: Option<String>,
 }
 
 pub fn discover(cfg: &Config) -> Vec<Source> {

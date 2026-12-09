@@ -54,8 +54,12 @@ impl Poller {
 
 /// What shows for a source before its first read.
 fn first_account(s: &Source) -> Account {
-    // A slow source starts from its last saved reading until the fresh one lands.
-    let saved = s.remember.then(|| crate::cache::load(&s.key)).flatten();
+    // Every source starts from its last saved good reading until the fresh one lands, and
+    // keeps showing it if that read fails.
+    account_from(s, crate::cache::load(&s.key, s.identity.as_deref()))
+}
+
+fn account_from(s: &Source, saved: Option<crate::cache::Saved>) -> Account {
     let (reading, fetched_at, account) = match saved {
         Some((groups, at, who)) => (Reading::Ok(groups), Some(at), who),
         None => (Reading::Loading, None, None),
@@ -67,6 +71,8 @@ fn first_account(s: &Source) -> Account {
         account: account.or_else(|| s.account.clone()),
         reading,
         fetched_at,
+        error: None,
+        note: None,
     }
 }
 
@@ -243,7 +249,7 @@ const LEASE_TTL: Duration = Duration::from_secs(120);
 
 /// Take the reading another copy of the app saved for `src`, when it is newer than ours.
 fn adopt_saved(s: &mut Shared, src: &Source) {
-    let Some((groups, at, who)) = crate::cache::load(&src.key) else {
+    let Some((groups, at, who)) = crate::cache::load(&src.key, src.identity.as_deref()) else {
         return;
     };
     let Some(acc) = s.accounts.iter_mut().find(|a| a.key == src.key) else {
@@ -253,6 +259,7 @@ fn adopt_saved(s: &mut Shared, src: &Source) {
     if !ours_ok || acc.fetched_at.is_none_or(|t| t < at) {
         acc.reading = Reading::Ok(groups);
         acc.fetched_at = Some(at);
+        acc.error = None;
         if who.is_some() {
             acc.account = who;
         }
@@ -278,11 +285,12 @@ fn adopt_twin(s: &mut Shared, src: &Source) {
         .filter(|a| matches!(a.reading, Reading::Ok(_)))
         .filter(|a| a.fetched_at.is_some_and(|t| mine.is_none_or(|m| m < t)))
         .max_by_key(|a| a.fetched_at)
-        .map(|a| (a.reading.clone(), a.fetched_at));
-    if let Some((reading, at)) = twin {
+        .map(|a| (a.reading.clone(), a.fetched_at, a.error.clone()));
+    if let Some((reading, at, error)) = twin {
         let acc = &mut s.accounts[me];
         acc.reading = reading;
         acc.fetched_at = at;
+        acc.error = error;
     }
 }
 
@@ -356,19 +364,14 @@ fn spawn_fetch(src: Source, shared: Arc<Mutex<Shared>>, ctx: eframe::egui::Conte
                     let account = f.account.as_deref().or(src.account.as_deref());
                     crate::usagelog::record(src.provider, account, f);
                 }
-                if src.remember {
-                    match &result {
-                        Ok(f) => crate::cache::save(&src.key, &f.groups, f.account.as_deref()),
-                        // A signed-out Claude account must not get its old numbers back from
-                        // the saved reading on the next tick.
-                        Err(e)
-                            if src.provider == Provider::Claude
-                                && !crate::providers::is_transient(e) =>
-                        {
-                            crate::cache::clear(&src.key)
-                        }
-                        Err(_) => {}
-                    }
+                // Every good reading is kept, for the next launch and for a read that fails.
+                if let Ok(f) = &result {
+                    crate::cache::save(
+                        &src.key,
+                        &f.groups,
+                        f.account.as_deref(),
+                        src.identity.as_deref(),
+                    );
                 }
                 drop(lease);
                 let mut s = shared.lock().unwrap();
@@ -388,10 +391,6 @@ fn spawn_fetch(src: Source, shared: Arc<Mutex<Shared>>, ctx: eframe::egui::Conte
     true
 }
 
-/// How long old Claude numbers outlive reads that keep failing. Past the length of the 5-hour
-/// window they say nothing about it, so "no data" and the reason replace them.
-const CLAUDE_KEEP_SECS: i64 = 5 * 60 * 60;
-
 fn apply(s: &mut Shared, src: &Source, result: Result<crate::providers::Fetched, String>) {
     let pos = s.accounts.iter().position(|a| a.key == src.key);
     match result {
@@ -407,6 +406,8 @@ fn apply(s: &mut Shared, src: &Source, result: Result<crate::providers::Fetched,
                         account: None,
                         reading: Reading::Loading,
                         fetched_at: None,
+                        error: None,
+                        note: None,
                     });
                     s.accounts.last_mut().unwrap()
                 }
@@ -415,6 +416,7 @@ fn apply(s: &mut Shared, src: &Source, result: Result<crate::providers::Fetched,
             acc.account = f.account.or_else(|| src.account.clone());
             acc.title = f.title;
             acc.fetched_at = Some(Utc::now());
+            acc.error = None;
         }
         Err(e) => {
             let inactive = e == crate::providers::INACTIVE;
@@ -430,26 +432,21 @@ fn apply(s: &mut Shared, src: &Source, result: Result<crate::providers::Fetched,
             let transient = crate::providers::is_transient(&e);
             let acc = &mut s.accounts[i];
             let has_numbers = matches!(acc.reading, Reading::Ok(_));
-            let outdated = src.provider == Provider::Claude
-                && acc
-                    .fetched_at
-                    .is_some_and(|t| (Utc::now() - t).num_seconds() >= CLAUDE_KEEP_SECS);
-            if transient && ((has_numbers && !outdated) || acc.inactive()) {
-                // Keep the last good reading through a rate limit or a network blip, and an
-                // account that hid itself stays hidden.
+            if transient && acc.inactive() {
+                // An account that hid itself stays hidden through a passing failure.
             } else if inactive {
                 acc.reading = Reading::Unavailable(e);
+                acc.error = None;
                 // When it was found out: only a newer reading of a twin folder replaces it.
                 acc.fetched_at = Some(Utc::now());
             } else if src.optional && !transient {
                 s.accounts.remove(i);
+            } else if has_numbers {
+                // Whatever the failure, the last good reading stays: its age and the failed
+                // read are said on the card, and `fetched_at` keeps the time it was read.
+                acc.error = Some(e);
             } else {
-                // Or the saved reading would bring the old numbers back on the next tick.
-                if has_numbers && transient && src.remember {
-                    crate::cache::clear(&src.key);
-                }
-                // A lasting failure (expired login, signed out) replaces old numbers, which
-                // would otherwise pass for current ones.
+                // Never read: nothing to show but the reason.
                 acc.reading = Reading::Unavailable(e);
             }
         }
@@ -471,6 +468,7 @@ mod tests {
             optional,
             remember: false,
             account: Some("~/.claude".into()),
+            identity: None,
         }
     }
 
@@ -478,6 +476,7 @@ mod tests {
         Ok(Fetched {
             groups: vec![Group {
                 note: None,
+                tip: None,
                 name: String::new(),
                 windows: vec![Window::new("5 horas", 0.5)],
             }],
@@ -495,6 +494,8 @@ mod tests {
             account: None,
             reading: Reading::Loading,
             fetched_at: None,
+            error: None,
+            note: None,
         });
         s
     }
@@ -523,22 +524,84 @@ mod tests {
     }
 
     #[test]
-    fn lasting_failure_replaces_old_numbers() {
+    fn a_failed_read_keeps_the_last_good_reading() {
         let src = source(false);
         let mut s = shared_with(&src);
         apply(&mut s, &src, ok());
         let read_at = s.accounts[0].fetched_at;
-        apply(&mut s, &src, Err(crate::providers::status_error(429)));
-        assert!(matches!(s.accounts[0].reading, Reading::Ok(_)));
-        // A failed read does not make the old numbers look newer.
-        assert!(read_at.is_some() && s.accounts[0].fetched_at == read_at);
-        apply(
-            &mut s,
+        for why in [
+            crate::providers::status_error(429),
+            "login expirado — abra o agente para renovar".to_string(),
+            "agy não respondeu".to_string(),
+        ] {
+            apply(&mut s, &src, Err(why.clone()));
+            let acc = &s.accounts[0];
+            assert_eq!(acc.windows().count(), 1, "{why}");
+            assert_eq!(acc.error.as_deref(), Some(why.as_str()));
+            // A failed read does not make the old numbers look newer.
+            assert!(read_at.is_some() && acc.fetched_at == read_at);
+            assert_eq!(acc.account.as_deref(), Some("~/.claude"));
+        }
+        // The next good read replaces them and clears the failure.
+        apply(&mut s, &src, ok());
+        assert!(s.accounts[0].error.is_none() && s.accounts[0].fetched_at > read_at);
+    }
+
+    #[test]
+    fn only_an_account_never_read_has_no_data() {
+        let src = source(false);
+        let mut s = shared_with(&src);
+        apply(&mut s, &src, Err("agy não respondeu".into()));
+        assert!(matches!(&s.accounts[0].reading,
+            Reading::Unavailable(r) if r == "agy não respondeu"));
+        assert!(s.accounts[0].error.is_none());
+    }
+
+    #[test]
+    fn a_launch_starts_from_the_stored_reading_and_keeps_it_when_the_read_fails() {
+        let src = source(false);
+        let read_at = Utc::now() - chrono::Duration::hours(3);
+        let stored = ok().unwrap().groups;
+        let mut s = Shared::default();
+        s.accounts.push(account_from(
             &src,
-            Err("login expirado — abra o agente para renovar".into()),
-        );
-        assert!(matches!(s.accounts[0].reading, Reading::Unavailable(_)));
-        assert_eq!(s.accounts[0].account.as_deref(), Some("~/.claude"));
+            Some((stored, read_at, Some("ana".into()))),
+        ));
+        // At once, with no failure to report yet.
+        let acc = &s.accounts[0];
+        assert_eq!(acc.windows().count(), 1);
+        assert!(acc.error.is_none() && acc.fetched_at == Some(read_at));
+        assert_eq!(acc.account.as_deref(), Some("ana"));
+        apply(&mut s, &src, Err("agy não respondeu".into()));
+        let acc = &s.accounts[0];
+        assert_eq!(acc.windows().count(), 1);
+        assert_eq!(acc.error.as_deref(), Some("agy não respondeu"));
+        assert_eq!(acc.fetched_at, Some(read_at));
+        // Nothing stored and nothing read: loading, as before.
+        let fresh = account_from(&src, None);
+        assert!(matches!(fresh.reading, Reading::Loading));
+    }
+
+    #[test]
+    fn a_newer_reading_from_another_copy_clears_the_failure() {
+        let mut src = source(false);
+        src.remember = true;
+        let mut s = shared_with(&src);
+        apply(&mut s, &src, ok());
+        apply(&mut s, &src, Err("agy não respondeu".into()));
+        assert!(s.accounts[0].error.is_some());
+        let mut twin = src.clone();
+        twin.key = "twin".into();
+        s.accounts.push(Account {
+            key: twin.key.clone(),
+            account: Some("~/.claude".into()),
+            fetched_at: Some(Utc::now() + chrono::Duration::seconds(5)),
+            error: None,
+            note: None,
+            ..s.accounts[0].clone()
+        });
+        adopt_twin(&mut s, &src);
+        assert!(s.accounts[0].error.is_none());
     }
 
     #[test]
@@ -552,10 +615,13 @@ mod tests {
             account: None,
             reading: Reading::Ok(vec![Group {
                 note: None,
+                tip: None,
                 name: String::new(),
                 windows: vec![Window::new("5 horas", 0.2).resets(Some(resets))],
             }]),
             fetched_at: Some(fetched),
+            error: None,
+            note: None,
         };
         // Read before the reset, reset now behind us: stale.
         assert!(just_reset(&acc(now - d(300), now - d(10)), None, now));
@@ -638,27 +704,26 @@ mod tests {
     }
 
     #[test]
-    fn old_claude_numbers_end_after_failing_for_too_long() {
-        let src = source(false);
+    fn old_numbers_stay_however_long_reads_keep_failing() {
+        for provider in [Provider::Claude, Provider::Codex, Provider::Antigravity] {
+            let mut src = source(false);
+            src.provider = provider;
+            let mut s = shared_with(&src);
+            apply(&mut s, &src, ok());
+            s.accounts[0].fetched_at = Some(Utc::now() - chrono::Duration::days(2));
+            apply(&mut s, &src, Err("resposta inesperada".into()));
+            assert!(matches!(s.accounts[0].reading, Reading::Ok(_)));
+            assert!(s.accounts[0].error.is_some());
+        }
+    }
+
+    #[test]
+    fn an_extra_account_that_cannot_be_read_still_goes_away() {
+        let src = source(true);
         let mut s = shared_with(&src);
-        let aged = |s: &mut Shared, secs| {
-            apply(s, &src, ok());
-            s.accounts[0].fetched_at = Some(Utc::now() - chrono::Duration::seconds(secs));
-            apply(s, &src, Err("resposta inesperada".into()));
-        };
-        aged(&mut s, CLAUDE_KEEP_SECS - 60);
-        assert!(matches!(s.accounts[0].reading, Reading::Ok(_)));
-        aged(&mut s, CLAUDE_KEEP_SECS);
-        assert!(matches!(&s.accounts[0].reading,
-            Reading::Unavailable(r) if r == "resposta inesperada"));
-        // Other vendors keep theirs, as before.
-        let mut other = source(false);
-        other.provider = Provider::Codex;
-        let mut s = shared_with(&other);
-        apply(&mut s, &other, ok());
-        s.accounts[0].fetched_at = Some(Utc::now() - chrono::Duration::days(2));
-        apply(&mut s, &other, Err("resposta inesperada".into()));
-        assert!(matches!(s.accounts[0].reading, Reading::Ok(_)));
+        apply(&mut s, &src, ok());
+        apply(&mut s, &src, Err("não conectado".into()));
+        assert!(s.accounts.is_empty());
     }
 
     #[test]

@@ -90,11 +90,18 @@ pub fn snapshot(accounts: &[Account], hidden: &[String]) -> Value {
         .iter()
         .filter(|a| !hidden.contains(&a.key))
         .map(|a| {
+            // `ok` stays `ok` for numbers kept through a failed read: the phone app draws the
+            // numbers for it and only a message for any other state. `failed`, `age_secs` and
+            // the notes say they are not fresh.
             let (state, message, groups) = match &a.reading {
                 Reading::Loading => ("loading", None, Vec::new()),
                 Reading::Unavailable(r) => ("unavailable", Some(r.clone()), Vec::new()),
-                Reading::Ok(g) => ("ok", None, g.clone()),
+                Reading::Ok(g) => ("ok", a.error.clone(), g.clone()),
             };
+            let failed = a.error.is_some() || groups.iter().any(|g| g.tip.is_some());
+            let age = a
+                .fetched_at
+                .map(|t| (chrono::Utc::now() - t).num_seconds().max(0));
             json!({
                 "key": a.key,
                 "provider": a.provider.name(),
@@ -104,9 +111,18 @@ pub fn snapshot(accounts: &[Account], hidden: &[String]) -> Value {
                 "message": message,
                 "message_en": message.as_deref().map(|m| en.data(m)),
                 "fetched_at": a.fetched_at.map(|t| t.to_rfc3339()),
+                "failed": failed,
+                "age_secs": age,
+                "note": a.note,
+                "note_en": a.note.as_deref().map(|n| en.data(n)),
                 "groups": groups.iter().map(|g| json!({
                     "name": g.name,
                     "name_en": en.data(&g.name),
+                    "failed": g.tip.is_some(),
+                    "note": g.note,
+                    "note_en": g.note.as_deref().map(|n| en.data(n)),
+                    "message": g.tip,
+                    "message_en": g.tip.as_deref().map(|n| en.data(n)),
                     "windows": g.windows.iter().map(|w| json!({
                         "label": w.label,
                         "label_en": en.data(&w.label),
@@ -136,5 +152,71 @@ mod tests {
         assert_eq!(fewer["cards"].as_array().unwrap().len(), n - 1);
         let text = all.to_string().to_lowercase();
         assert!(!text.contains("token") && !text.contains("credential"));
+    }
+
+    #[test]
+    fn a_kept_reading_is_marked_with_its_age_and_why() {
+        let accs = crate::demo::failed();
+        let snap = snapshot(&accs, &[]);
+        let card = |key: &str| {
+            snap["cards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["key"] == key)
+                .unwrap()
+                .clone()
+        };
+        // Numbers still drawn by the phone app (`ok`), flagged as not fresh.
+        let agy = card("antigravity");
+        assert_eq!(agy["state"], "ok");
+        assert_eq!(agy["failed"], true);
+        assert!(agy["age_secs"].as_i64().unwrap() >= 200 * 60);
+        assert!(agy["note_en"].as_str().unwrap().ends_with(" ago"));
+        assert_eq!(agy["message_en"], "not signed in — sign in with agy");
+        // A Claude account says it on its own group.
+        let claude = card("claude");
+        assert_eq!(claude["failed"], true);
+        assert!(
+            claude["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| g["failed"] == true && g["note_en"].as_str().unwrap().ends_with(" ago"))
+        );
+        // A card that read well says nothing.
+        let fine = card("codex");
+        assert_eq!(fine["failed"], false);
+        assert!(fine["note"].is_null());
+    }
+
+    #[test]
+    fn a_failed_claude_group_with_every_window_reset_is_still_flagged() {
+        use crate::model::{Account, Group, Provider, Reading};
+        let now = chrono::Utc::now();
+        let acc = Account {
+            key: "c".into(),
+            provider: Provider::Claude,
+            title: None,
+            account: Some("a".into()),
+            reading: Reading::Ok(vec![Group {
+                note: None,
+                tip: None,
+                name: "x".into(),
+                windows: vec![
+                    crate::model::Window::new("5 horas", 0.2)
+                        .resets(Some(now - chrono::Duration::minutes(60)))
+                        .length_mins(300),
+                ],
+            }]),
+            fetched_at: Some(now - chrono::Duration::minutes(200)),
+            error: Some("claude não respondeu".into()),
+            note: None,
+        };
+        let snap = snapshot(&[acc], &[]);
+        let card = &snap["cards"][0];
+        assert_eq!(card["failed"], true);
+        assert_eq!(card["groups"][0]["failed"], true);
+        assert_eq!(card["groups"][0]["message"], "claude não respondeu");
     }
 }
