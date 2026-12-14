@@ -124,13 +124,21 @@ pub fn snapshot(accounts: &[Account], hidden: &[String]) -> Value {
                     "message": g.tip,
                     "message_en": g.tip.as_deref().map(|n| en.data(n)),
                     // A window awaiting a reading has no level to send.
-                    "windows": g.windows.iter().filter(|w| !w.awaiting).map(|w| json!({
-                        "label": w.label,
-                        "label_en": en.data(&w.label),
-                        "remaining": w.remaining,
-                        "resets_at": w.resets_at.map(|t| t.to_rfc3339()),
-                        "length_secs": w.length.map(|d| d.as_secs()),
-                    })).collect::<Vec<_>>(),
+                    "windows": g.windows.iter().filter(|w| !w.awaiting).map(|w| {
+                        let mut v = json!({
+                            "label": w.label,
+                            "label_en": en.data(&w.label),
+                            "remaining": w.remaining,
+                            "resets_at": w.resets_at.map(|t| t.to_rfc3339()),
+                            "length_secs": w.length.map(|d| d.as_secs()),
+                        });
+                        if w.off {
+                            v["off"] = true.into();
+                            v["note"] = crate::model::OFF_NOTE.into();
+                            v["note_en"] = en.data(crate::model::OFF_NOTE).into();
+                        }
+                        v
+                    }).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
             })
         })
@@ -141,6 +149,30 @@ pub fn snapshot(accounts: &[Account], hidden: &[String]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_off_window_says_so_and_levels_keep_their_decimals() {
+        use crate::model::{Group, Window};
+        let mut account = crate::demo::accounts().swap_remove(0);
+        account.provider = crate::model::Provider::Antigravity;
+        account.reading = Reading::Ok(vec![Group {
+            name: "Claude & GPT".into(),
+            note: None,
+            tip: None,
+            windows: vec![
+                Window::new("5 horas", 1.0).length_mins(300).off(),
+                Window::new("Semanal", 0.9345).length_mins(10_080),
+            ],
+        }]);
+        let snap = snapshot(&[account], &[]);
+        let w = &snap["cards"][0]["groups"][0]["windows"];
+        assert_eq!(w[0]["off"], true);
+        assert_eq!(w[0]["remaining"], 0.0);
+        assert_eq!(w[0]["note"], "Desligado até a renovação semanal");
+        assert_eq!(w[0]["note_en"], "Off until weekly reset");
+        assert!(w[1].get("off").is_none());
+        assert!((w[1]["remaining"].as_f64().unwrap() - 0.9345).abs() < 1e-6);
+    }
 
     #[test]
     fn snapshot_has_no_secrets_and_respects_hidden() {

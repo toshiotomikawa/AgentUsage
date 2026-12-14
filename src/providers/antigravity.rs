@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Minimum seconds between `agy -p /usage` runs (each launch spawns a ~165 MB CLI process).
-const MIN_INTERVAL_SECS: u64 = 60;
+const MIN_INTERVAL_SECS: u64 = 30;
 
 /// Initial and maximum pause after `agy` reports it is not signed in.
 const INITIAL_AUTH_BACKOFF: Duration = Duration::from_secs(5 * 60);
@@ -280,6 +280,11 @@ pub(crate) fn parse(v: &Value) -> Vec<Group> {
             if mins > 0 {
                 w = w.length_mins(mins);
             }
+            // With the weekly limit spent, agy disables the five-hour one yet still reports it
+            // as full.
+            if mins == 300 && b.get("disabled").and_then(Value::as_bool) == Some(true) {
+                w = w.off();
+            }
             windows.push(w);
         }
         if windows.is_empty() {
@@ -420,8 +425,22 @@ mod tests {
     }
 
     #[test]
-    fn polls_at_most_once_a_minute() {
-        assert_eq!(source().min_interval, Some(60));
+    fn polls_every_30_seconds() {
+        assert_eq!(source().min_interval, Some(30));
+    }
+
+    #[test]
+    fn a_disabled_five_hour_limit_is_off_not_full() {
+        let v: Value = serde_json::from_str(
+            r#"{"command":{"data":{"groups":[{"name":"Claude and GPT models","buckets":[
+              {"window":"weekly","remaining_fraction":0,"reset_time":"2026-12-14T14:00:25Z"},
+              {"window":"5h","disabled":true,"remaining_fraction":1}]}]}}}"#,
+        )
+        .unwrap();
+        let w = &parse(&v)[0].windows;
+        assert!(w[0].off && w[0].remaining == 0.0 && w[0].resets_at.is_none());
+        assert!(!w[0].idle(chrono::Utc::now()));
+        assert!(!w[1].off);
     }
 
     #[test]

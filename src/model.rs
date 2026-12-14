@@ -38,7 +38,13 @@ pub struct Window {
     /// Reset since the last reading: a fresh window nobody has read yet, drawn as a placeholder
     /// (full, with no percentage) until a read lands. Never stored or sent to the phone.
     pub awaiting: bool,
+    /// Switched off by the vendor until a longer window renews (agy's five-hour limit once the
+    /// weekly one is spent): nothing can be used, and there is no timer of its own.
+    pub off: bool,
 }
+
+/// Said in place of an off window's level.
+pub const OFF_NOTE: &str = "Desligado até a renovação semanal";
 
 impl Window {
     pub fn new(label: impl Into<String>, remaining: f32) -> Self {
@@ -52,7 +58,15 @@ impl Window {
             resets_at: None,
             length: None,
             awaiting: false,
+            off: false,
         }
+    }
+
+    pub fn off(mut self) -> Self {
+        self.remaining = 0.0;
+        self.resets_at = None;
+        self.off = true;
+        self
     }
 
     /// This window as it stands after its reset: full, with no reset time, awaiting a reading.
@@ -61,6 +75,7 @@ impl Window {
             remaining: 1.0,
             resets_at: None,
             awaiting: true,
+            off: false,
             ..self.clone()
         }
     }
@@ -186,25 +201,41 @@ pub fn age_note(read_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
 /// window stays as it is (it is full either way). A group with no window left unreset has
 /// nothing real to show and goes.
 fn after_reset(groups: &[Group], now: DateTime<Utc>) -> Vec<Group> {
-    let current = |w: &Window| w.resets_at.is_none_or(|at| at > now) || w.idle(now);
     groups
         .iter()
-        .filter(|g| g.windows.iter().any(current))
-        .map(|g| Group {
-            windows: g
-                .windows
-                .iter()
-                .map(|w| {
-                    if current(w) {
-                        w.clone()
-                    } else {
-                        w.after_reset()
-                    }
-                })
-                .collect(),
-            ..g.clone()
+        .filter_map(|g| {
+            // An off window comes back when the longer one it waits for resets.
+            let lifted = renewed(&g.windows, now);
+            let current = |w: &Window| {
+                if w.off {
+                    !lifted
+                } else {
+                    w.resets_at.is_none_or(|at| at > now) || w.idle(now)
+                }
+            };
+            g.windows.iter().any(current).then(|| Group {
+                windows: g
+                    .windows
+                    .iter()
+                    .map(|w| {
+                        if current(w) {
+                            w.clone()
+                        } else {
+                            w.after_reset()
+                        }
+                    })
+                    .collect(),
+                ..g.clone()
+            })
         })
         .collect()
+}
+
+/// Whether a window longer than a day has reset since it was read.
+pub fn renewed(windows: &[Window], now: DateTime<Utc>) -> bool {
+    windows
+        .iter()
+        .any(|w| w.period() != Period::Hours && w.resets_at.is_some_and(|at| at <= now))
 }
 
 impl Account {
@@ -270,7 +301,7 @@ impl Group {
     fn worst(&self, now: DateTime<Utc>) -> Option<&Window> {
         self.windows
             .iter()
-            .filter(|w| !w.awaiting)
+            .filter(|w| !w.awaiting && !w.off)
             .reduce(|a, b| worse(a, b, now))
     }
 }
@@ -299,7 +330,7 @@ impl Account {
     pub fn by_period(&self, now: DateTime<Utc>) -> [Option<&Window>; 3] {
         let mut out: [Option<&Window>; 3] = [None; 3];
         let windows = self.ring_group(now).into_iter().flat_map(|g| &g.windows);
-        for w in windows.filter(|w| !w.awaiting) {
+        for w in windows.filter(|w| !w.awaiting && !w.off) {
             let i = w.period() as usize;
             out[i] = Some(out[i].map_or(w, |b| worse(w, b, now)));
         }

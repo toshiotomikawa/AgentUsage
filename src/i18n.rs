@@ -51,6 +51,10 @@ const DATA: &[(&str, &str)] = &[
     ),
     ("sem login do chatgpt", "not signed in to ChatGPT"),
     (
+        "Desligado até a renovação semanal",
+        "Off until weekly reset",
+    ),
+    (
         "sem login — entre no agy",
         "not signed in — sign in with agy",
     ),

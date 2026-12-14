@@ -78,7 +78,7 @@ fn write(
             if state.get(&key).is_some_and(|old| same(old, &now_last)) {
                 continue;
             }
-            let line = json!({
+            let mut line = json!({
                 "time": now.to_rfc3339(),
                 "provider": provider.name(),
                 "account": account,
@@ -89,6 +89,9 @@ fn write(
                 "resets_at": w.resets_at.map(|t| t.to_rfc3339()),
                 "length_secs": w.length.map(|d| d.as_secs()),
             });
+            if w.off {
+                line["off"] = true.into();
+            }
             lines.push_str(&line.to_string());
             lines.push('\n');
             state.insert(key, now_last);

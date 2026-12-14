@@ -1202,6 +1202,17 @@ impl Dashboard {
             FontId::proportional(13.0),
             lerp_color(pal.muted, pal.text, hover * 0.6).gamma_multiply(a),
         );
+        // Switched off by the vendor: the reason where the bar would be, and no level to show.
+        if w.off {
+            p.text(
+                pos2(row.left(), row.top() + 22.0 + BAR_H / 2.0),
+                Align2::LEFT_CENTER,
+                lang.data(crate::model::OFF_NOTE),
+                FontId::proportional(12.0),
+                pal.muted.gamma_multiply(a * 0.8),
+            );
+            return;
+        }
         // Right side: countdown (muted), then the percentage.
         // A window reset since the last reading has no level yet: a dash for the percentage, a
         // muted word in the countdown's place and a ghost bar, never a green 100%.

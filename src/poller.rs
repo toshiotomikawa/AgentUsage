@@ -17,6 +17,9 @@ pub struct Shared {
     /// Sources with a read in progress, and when it started; a source never runs twice at once.
     pub fetching: HashMap<String, Instant>,
     pub last_refresh: Option<chrono::DateTime<Utc>>,
+    /// `fetched_at` of each source's last read made here, to tell it from one taken from another
+    /// copy of the app or a twin folder.
+    own: HashMap<String, chrono::DateTime<Utc>>,
 }
 
 pub struct Poller {
@@ -152,19 +155,17 @@ fn run(
                     .iter()
                     .any(|a| a.key == src.key && just_reset(a, tried, now))
             };
-            // Fresh: tried recently here, or read recently by anyone (this copy, another copy
-            // or a twin folder).
-            let fresh = |min: u64| {
-                let tried = last_run
-                    .get(&src.key)
-                    .is_some_and(|at| at.elapsed() < Duration::from_secs(min));
-                let read = shared.lock().unwrap().accounts.iter().any(|a| {
-                    a.key == src.key
-                        && matches!(a.reading, Reading::Ok(_))
-                        && a.fetched_at
-                            .is_some_and(|t| (Utc::now() - t).num_seconds() < min as i64)
-                });
-                tried || read
+            // How old a reading taken from another copy or a twin folder is. Our own reads are
+            // timed from their start (`last_run`): timed from their end as well, each pace would
+            // stretch by the time the read takes.
+            let others_age = || {
+                let s = shared.lock().unwrap();
+                s.accounts
+                    .iter()
+                    .filter(|a| a.key == src.key && matches!(a.reading, Reading::Ok(_)))
+                    .filter_map(|a| a.fetched_at)
+                    .find(|t| s.own.get(&src.key) != Some(t))
+                    .map(|t| (Utc::now() - t).num_seconds())
             };
             // The last read failed, so the numbers shown are old: ask again sooner than the usual
             // pace (the provider's own backoff still spaces the tries), and let Refresh through
@@ -177,18 +178,15 @@ fn run(
                     .iter()
                     .any(|a| a.key == src.key && a.error.is_some())
             };
-            if let Some(min) = src
-                .min_interval
-                .map(|own| interval(src.provider, own, chosen))
-                .map(|min| {
-                    if failed() {
-                        min.min(CLAUDE_FLOOR_SECS)
-                    } else {
-                        min
-                    }
-                })
-                && fresh(min)
-                && (!manual || (has_data() && !failed()))
+            let paced = src.min_interval.is_some();
+            let mut min = pace(src, every, chosen);
+            if failed() {
+                min = min.min(CLAUDE_FLOOR_SECS);
+            }
+            let tried = last_run.get(&src.key).map(Instant::elapsed);
+            let read = paced.then(others_age).flatten();
+            if fresh(tried, read, min)
+                && (!manual || (paced && has_data() && !failed()))
                 && !reset_passed()
             {
                 continue;
@@ -200,8 +198,12 @@ fn run(
         if window_visible() {
             ctx.request_repaint();
         }
-        // Wait for the interval or a manual refresh.
-        match rx.recv_timeout(every) {
+        // Wait until a source is due, one interval at most, or for a manual refresh.
+        let dues = sources.iter().filter_map(|src| {
+            let at = last_run.get(&src.key)?;
+            Some(*at + Duration::from_secs(pace(src, every, chosen)))
+        });
+        match rx.recv_timeout(next_wake(dues, Instant::now(), every)) {
             Ok(()) => manual = true,
             Err(mpsc::RecvTimeoutError::Timeout) => manual = false,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -209,6 +211,26 @@ fn run(
         // Collapse a burst of clicks into one refresh.
         while rx.try_recv().is_ok() {}
     }
+}
+
+/// Seconds between reads of `src`; one with no pace of its own is read once per interval.
+fn pace(src: &Source, every: Duration, chosen: Option<u32>) -> u64 {
+    src.min_interval
+        .map_or(every.as_secs(), |own| interval(src.provider, own, chosen))
+}
+
+/// Whether a source was tried here, or read by someone else, under `min` seconds ago.
+fn fresh(tried: Option<Duration>, others_age: Option<i64>, min: u64) -> bool {
+    tried.is_some_and(|ago| ago < Duration::from_secs(min))
+        || others_age.is_some_and(|secs| secs < min as i64)
+}
+
+/// How long to sleep: until the next source is due, never longer than `every`. A source already
+/// overdue is being read or waits on another reader, so it waits for the regular pass.
+fn next_wake(dues: impl Iterator<Item = Instant>, now: Instant, every: Duration) -> Duration {
+    dues.filter(|due| *due > now)
+        .map(|due| due - now)
+        .fold(every, Duration::min)
 }
 
 /// The least time between Claude reads. Each one asks Anthropic for the usage and starts a
@@ -433,8 +455,10 @@ fn apply(s: &mut Shared, src: &Source, result: Result<crate::providers::Fetched,
             acc.reading = Reading::Ok(f.groups);
             acc.account = f.account.or_else(|| src.account.clone());
             acc.title = f.title;
-            acc.fetched_at = Some(Utc::now());
+            let now = Utc::now();
+            acc.fetched_at = Some(now);
             acc.error = None;
+            s.own.insert(src.key.clone(), now);
         }
         Err(e) => {
             let inactive = e == crate::providers::INACTIVE;
@@ -473,6 +497,30 @@ fn apply(s: &mut Shared, src: &Source, result: Result<crate::providers::Fetched,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_30_second_source_is_read_every_30_seconds() {
+        let secs = Duration::from_secs;
+        let every = secs(20);
+        // Read at `start`; the loop's regular pass at 20 s leaves it alone and sleeps only the
+        // 10 s left, then it is due.
+        let start = Instant::now();
+        assert!(fresh(Some(secs(20)), None, 30));
+        let wait = next_wake([start + secs(30)].into_iter(), start + secs(20), every);
+        assert_eq!(wait, secs(10));
+        assert!(!fresh(Some(secs(30)), None, 30));
+        // A reading taken from another copy still counts.
+        assert!(fresh(Some(secs(30)), Some(5), 30));
+        // Never past the regular interval, and an overdue source waits for it.
+        assert_eq!(
+            next_wake([start + secs(720)].into_iter(), start, every),
+            every
+        );
+        assert_eq!(
+            next_wake([start].into_iter(), start + secs(1), every),
+            every
+        );
+    }
+
     use super::*;
     use crate::model::{Group, Window};
     use crate::providers::Fetched;
@@ -876,7 +924,7 @@ mod tests {
                 answer.lock().unwrap().clone().and_then(|()| ok())
             }
         });
-        // Short, so the test waits only until the first reading is old enough to be read again.
+        // Shorter than the loop's interval: the second read has to come when the source is due.
         src.min_interval = Some(3);
         let poller = Poller::start(
             move || vec![src.clone()],
@@ -886,9 +934,7 @@ mod tests {
         let idle = || poller.shared.lock().unwrap().in_flight == 0;
         let failed = || poller.shared.lock().unwrap().accounts[0].error.is_some();
         wait_for(&|| *reads.lock().unwrap() == 1 && idle());
-        std::thread::sleep(Duration::from_millis(3200));
         *answer.lock().unwrap() = Err("resposta inesperada".into());
-        poller.refresh();
         wait_for(&|| failed() && idle());
         // Just tried and failed: a click must not be swallowed as "read recently".
         *answer.lock().unwrap() = Ok(());

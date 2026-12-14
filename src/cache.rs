@@ -123,6 +123,7 @@ fn encode(
                 "remaining": w.remaining,
                 "resets_at": w.resets_at.map(|t| t.to_rfc3339()),
                 "length_secs": w.length.map(|d| d.as_secs()),
+                "off": w.off,
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
     })
@@ -141,6 +142,7 @@ fn decode(v: &Value, now: DateTime<Utc>, identity: Option<&str>) -> Option<Saved
     let mut groups = Vec::new();
     for g in v.get("groups")?.as_array()? {
         let mut windows = Vec::new();
+        let mut all = Vec::new();
         for w in g.get("windows")?.as_array()? {
             let mut win = Window::new(
                 w.get("label")?.as_str()?,
@@ -151,10 +153,17 @@ fn decode(v: &Value, now: DateTime<Utc>, identity: Option<&str>) -> Option<Saved
                 .get("length_secs")
                 .and_then(Value::as_u64)
                 .map(Duration::from_secs);
+            if w.get("off").and_then(Value::as_bool) == Some(true) {
+                win = win.off();
+            }
+            all.push(win.clone());
             // A full window stays (it is full either way); the others have a new quota.
             if win.resets_at.is_none_or(|t| t > now) || win.idle(now) {
                 windows.push(win);
             }
+        }
+        if crate::model::renewed(&all, now) {
+            windows.retain(|w| !w.off);
         }
         if !windows.is_empty() {
             groups.push(Group {
