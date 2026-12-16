@@ -225,13 +225,7 @@ impl Dashboard {
             ease_out_cubic(d / 0.15) * (1.0 - ease_in_out((d - 0.8) / 0.3))
         });
         if check < 1.0 {
-            refresh_icon(
-                &p,
-                refresh_c,
-                6.5,
-                self.spin,
-                glyph.gamma_multiply(1.0 - check),
-            );
+            refresh_icon(&p, refresh_c, self.spin, glyph.gamma_multiply(1.0 - check));
         }
         if let Some(d) = since_done
             && check > 0.0
@@ -511,8 +505,7 @@ impl Dashboard {
                     }
                 }
                 1 => {
-                    let fill = lerp_color(pal.card, pal.card_hover, hover);
-                    theme_icon(&p, c, f.theme, ink, fill);
+                    theme_icon(&p, c, f.theme, ink);
                     act.cycle_theme |= clicked;
                 }
                 _ => {
@@ -651,16 +644,7 @@ impl Dashboard {
                             Rect::from_center_size(ic, vec2(15.0, 15.0)),
                             ink,
                         ),
-                        Item::Theme => {
-                            // The moon is cut out in the row's own fill, hovered or not.
-                            let h = ui.ctx().animate_bool_with_time(
-                                ui.scope_id().with(("row-h", id)),
-                                resp.hovered(),
-                                0.15,
-                            );
-                            let fill = lerp_color(pal.card, pal.track, h);
-                            theme_icon(&p, ic, f.theme, ink, fill.gamma_multiply(shown));
-                        }
+                        Item::Theme => theme_icon(&p, ic, f.theme, ink),
                         Item::Update => update_mark(&faded, pal, ic, &f.update, ink),
                         Item::Lang => {
                             p.text(
@@ -1753,33 +1737,13 @@ fn arc(p: &Painter, c: Pos2, r: f32, frac: f32, stroke: Stroke) {
     ));
 }
 
-fn refresh_icon(p: &Painter, c: Pos2, r: f32, rot: f32, color: Color32) {
-    let start = rot - TAU * 0.05;
-    let sweep = TAU * 0.78;
-    let n = 32;
-    let pts: Vec<Pos2> = (0..=n)
-        .map(|i| c + Vec2::angled(start + sweep * i as f32 / n as f32) * r)
-        .collect();
-    let end = *pts.last().unwrap();
-    p.add(Shape::line(pts, PathStroke::new(1.6, color)));
-    // Arrowhead tangent to the arc's end.
-    let a = start + sweep;
-    let tangent = Vec2::angled(a + TAU / 4.0);
-    let radial = Vec2::angled(a);
-    let tip = end + tangent * 2.2;
-    p.add(Shape::convex_polygon(
-        vec![
-            tip,
-            end - tangent * 2.2 + radial * 3.0,
-            end - tangent * 2.2 - radial * 3.0,
-        ],
-        color,
-        Stroke::NONE,
-    ));
+fn refresh_icon(p: &Painter, c: Pos2, rot: f32, color: Color32) {
+    let svg = egui::include_image!("../assets/icons/refresh.svg");
+    icons::paint_line(p, svg, c, color, rot);
 }
 
 /// Sun (light), moon (dark) or monitor (follow the system).
-fn theme_icon(p: &Painter, c: Pos2, mode: ThemeMode, color: Color32, bg: Color32) {
+fn theme_icon(p: &Painter, c: Pos2, mode: ThemeMode, color: Color32) {
     let s = Stroke::new(1.5, color);
     match mode {
         ThemeMode::Light => {
@@ -1790,8 +1754,8 @@ fn theme_icon(p: &Painter, c: Pos2, mode: ThemeMode, color: Color32, bg: Color32
             }
         }
         ThemeMode::Dark => {
-            p.circle_filled(c, 6.5, color);
-            p.circle_filled(c + vec2(3.2, -2.6), 5.4, bg);
+            let svg = egui::include_image!("../assets/icons/dark-theme.svg");
+            icons::paint_line(p, svg, c, color, 0.0);
         }
         ThemeMode::System => {
             let screen = Rect::from_center_size(c - vec2(0.0, 1.5), vec2(14.0, 9.5));
@@ -1830,11 +1794,8 @@ fn check_icon(p: &Painter, c: Pos2, t: f32, color: Color32) {
 
 /// An arrow coming down onto a tray: download the new version.
 fn update_icon(p: &Painter, c: Pos2, color: Color32) {
-    let s = Stroke::new(1.5, color);
-    p.line_segment([c + vec2(0.0, -6.0), c + vec2(0.0, 2.5)], s);
-    p.line_segment([c + vec2(-3.5, -1.0), c + vec2(0.0, 2.5)], s);
-    p.line_segment([c + vec2(3.5, -1.0), c + vec2(0.0, 2.5)], s);
-    p.line_segment([c + vec2(-6.0, 6.0), c + vec2(6.0, 6.0)], s);
+    let svg = egui::include_image!("../assets/icons/update.svg");
+    icons::paint_line(p, svg, c, color, 0.0);
 }
 
 /// A menu switch: the track fills with the "on pace" color as `on` goes 0 to 1, the knob slides.
@@ -1853,12 +1814,10 @@ fn switch(p: &Painter, pal: &Palette, c: Pos2, on: f32, shown: f32) {
     );
 }
 
-/// Three ruled lines, a log's page.
+/// A written page: the usage log.
 fn log_icon(p: &Painter, c: Pos2, color: Color32) {
-    let s = Stroke::new(1.5, color);
-    for dy in [-5.0, 0.0, 5.0] {
-        p.line_segment([c + vec2(-6.0, dy), c + vec2(6.0, dy)], s);
-    }
+    let svg = egui::include_image!("../assets/icons/usage-log.svg");
+    icons::paint_line(p, svg, c, color, 0.0);
 }
 
 /// A power symbol: start with Windows.

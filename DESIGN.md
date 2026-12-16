@@ -272,6 +272,7 @@ Surfaces rely on 1px borders (`#e1e4e9` light, `#242429` dark) rather than heavy
 - **Cards, dropdown menu and Settings:** 10px corner radius (`CARD_R`), 24px card and Settings padding (12px around Settings' 34px rows), 6px menu padding.
 - **Menu and Settings rows:** 34px high with 7px corners on hover.
 - **Round buttons, provider icon discs, and status rings:** 28px diameter (`CIRCLE`), 2px ring stroke width (`RING_W`) across up to three concentric rings (hours, week, month).
+- **Line icons (moon, refresh, update, usage log):** drawings in `assets/icons` (24 units, 2-unit round strokes) shown in an 18px box, so the stroke is 1.5px.
 - **Quota bars:** 6px height (`BAR_H`) with 3px pill corners and a vertical pace tick centered on the bar.
 
 ## Do's and Don'ts

@@ -1,9 +1,11 @@
-//! Provider marks (SVG, rasterized by egui at the exact on-screen size so they stay sharp) and
-//! the app logo. Single-color marks are stored white and tinted with the text color.
+//! Provider marks and line icons (SVG, rasterized by egui at the exact on-screen size so they stay
+//! sharp) and the app logo. Single-color ones are stored white and tinted when painted.
 
 use crate::model::Provider;
 use eframe::egui::{
-    self, Color32, ColorImage, ImageSource, Rect, TextureHandle, TextureOptions, Ui, load::Bytes,
+    self, Color32, ColorImage, ImageSource, Mesh, Painter, Pos2, Rect, TextureHandle,
+    TextureOptions, Ui, Vec2, emath::GuiRounding, emath::Rot2, load::Bytes, load::TexturePoll,
+    pos2,
 };
 use image::RgbaImage;
 use image::imageops::FilterType;
@@ -14,6 +16,10 @@ pub const APP_ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon-tile.
 const APP_MASK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon-mask.png"));
 
 pub const REPO_URL: &str = "https://github.com/toshiotomikawa/AgentUsage";
+
+/// The line icons are drawn on 24 units with 2-unit strokes: 18px gives the 1.5px stroke of the
+/// ones painted by hand.
+const LINE_SIZE: f32 = 18.0;
 
 pub struct Icons {
     mask: RgbaImage,
@@ -82,6 +88,22 @@ pub fn paint_provider(ui: &Ui, p: Provider, rect: Rect, ink: Color32, alpha: f32
     egui::Image::new(src)
         .tint(tint.gamma_multiply(alpha))
         .paint_at(ui, rect);
+}
+
+/// Paint a line icon centred on `c`, tinted `ink` and turned by `angle`. It goes through the
+/// painter, so it takes the painter's fade like the icons painted by hand.
+pub fn paint_line(p: &Painter, src: ImageSource<'static>, c: Pos2, ink: Color32, angle: f32) {
+    let rect = Rect::from_center_size(c, Vec2::splat(LINE_SIZE))
+        .round_to_pixels(p.ctx().pixels_per_point());
+    if let Ok(TexturePoll::Ready { texture }) =
+        egui::Image::new(src).load_for_size(p.ctx(), rect.size())
+    {
+        let mut mesh = Mesh::with_texture(texture.id);
+        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        mesh.add_rect_with_uv(rect, uv, ink);
+        mesh.rotate(Rot2::from_angle(angle), rect.center());
+        p.add(mesh);
+    }
 }
 
 /// GitHub mark, tinted `ink`.
