@@ -1,7 +1,7 @@
 //! Background polling. Each source is fetched on its own thread so a slow vendor never delays
 //! the others; results land in shared state and wake the UI.
 
-use crate::model::{Account, Provider, Reading};
+use crate::model::{Account, Period, Provider, Reading};
 use crate::prefs::Prefs;
 use crate::providers::Source;
 use chrono::Utc;
@@ -179,7 +179,7 @@ fn run(
                     .any(|a| a.key == src.key && a.error.is_some())
             };
             let paced = src.min_interval.is_some();
-            let mut min = pace(src, every, chosen);
+            let mut min = pace(src, every, chosen, &shared.lock().unwrap().accounts);
             if failed() {
                 min = min.min(CLAUDE_FLOOR_SECS);
             }
@@ -201,7 +201,8 @@ fn run(
         // Wait until a source is due, one interval at most, or for a manual refresh.
         let dues = sources.iter().filter_map(|src| {
             let at = last_run.get(&src.key)?;
-            Some(*at + Duration::from_secs(pace(src, every, chosen)))
+            let secs = pace(src, every, chosen, &shared.lock().unwrap().accounts);
+            Some(*at + Duration::from_secs(secs))
         });
         match rx.recv_timeout(next_wake(dues, Instant::now(), every)) {
             Ok(()) => manual = true,
@@ -214,9 +215,25 @@ fn run(
 }
 
 /// Seconds between reads of `src`; one with no pace of its own is read once per interval.
-fn pace(src: &Source, every: Duration, chosen: Option<u32>) -> u64 {
-    src.min_interval
-        .map_or(every.as_secs(), |own| interval(src.provider, own, chosen))
+fn pace(src: &Source, every: Duration, chosen: Option<u32>, accounts: &[Account]) -> u64 {
+    src.min_interval.map_or(every.as_secs(), |own| {
+        let own = if src.provider == Provider::Claude && low(accounts, &src.key) {
+            own.min(CLAUDE_LOW_SECS)
+        } else {
+            own
+        };
+        interval(src.provider, own, chosen)
+    })
+}
+
+/// Whether the account's five-hour quota has less than a fifth left. Rounded to a tenth of a
+/// percent, so that 80% used (0.19999999 left as an `f32`) is not under it.
+fn low(accounts: &[Account], key: &str) -> bool {
+    accounts
+        .iter()
+        .filter(|a| a.key == key)
+        .flat_map(Account::windows)
+        .any(|w| w.period() == Period::Hours && (w.remaining * 1000.0).round() < 200.0)
 }
 
 /// Whether a source was tried here, or read by someone else, under `min` seconds ago.
@@ -236,6 +253,9 @@ fn next_wake(dues: impl Iterator<Item = Instant>, now: Instant, every: Duration)
 /// The least time between Claude reads. Each one asks Anthropic for the usage and starts a
 /// process of about 300 MB; asking every minute has been rate-limited before.
 const CLAUDE_FLOOR_SECS: u64 = 2 * 60;
+/// How often Claude is read while its five-hour quota is under a fifth, to follow it closely.
+/// Only its own pace: an interval chosen in Settings holds.
+const CLAUDE_LOW_SECS: u64 = 4 * 60;
 /// The most: the longest interval Settings offers.
 const CLAUDE_CEILING_SECS: u64 = 20 * 60;
 
@@ -699,6 +719,38 @@ mod tests {
         let failing = acc(now - d(900), now - d(200));
         assert!(!just_reset(&failing, Some(now - d(5)), now));
         assert!(just_reset(&failing, Some(now - d(199)), now));
+    }
+
+    #[test]
+    fn claude_is_read_more_often_while_under_a_fifth_of_five_hours_is_left() {
+        let mut src = source(false);
+        src.min_interval = Some(720);
+        let mut s = shared_with(&src);
+        let every = Duration::from_secs(60);
+        let five_hours = |used: f32| Window::new("5 horas", 1.0 - used / 100.0).length_mins(300);
+        let mut secs = |windows: Vec<Window>, chosen| {
+            s.accounts[0].reading = Reading::Ok(vec![Group {
+                note: None,
+                tip: None,
+                name: String::new(),
+                windows,
+            }]);
+            pace(&src, every, chosen, &s.accounts)
+        };
+        assert_eq!(secs(vec![five_hours(79.0)], None), 720);
+        assert_eq!(secs(vec![five_hours(80.0)], None), 720);
+        assert_eq!(secs(vec![five_hours(81.0)], None), 240);
+        // Back above a fifth once the window resets.
+        assert_eq!(secs(vec![five_hours(0.0)], None), 720);
+        // A low week alone changes nothing.
+        let week = Window::new("Semanal", 0.05).length_mins(10_080);
+        assert_eq!(secs(vec![five_hours(10.0), week], None), 720);
+        // An interval chosen in Settings holds, slower or faster.
+        assert_eq!(secs(vec![five_hours(90.0)], Some(15)), 900);
+        assert_eq!(secs(vec![five_hours(90.0)], Some(2)), 120);
+        // A hidden account (inactive or signed out) has no numbers to run low.
+        s.accounts[0].reading = Reading::Unavailable(crate::providers::INACTIVE.into());
+        assert_eq!(pace(&src, every, None, &s.accounts), 720);
     }
 
     #[test]

@@ -256,7 +256,6 @@ impl Account {
         self.title.as_deref().unwrap_or(self.provider.name())
     }
 
-    #[cfg(test)]
     pub fn windows(&self) -> impl Iterator<Item = &Window> {
         let groups: &[Group] = match &self.reading {
             Reading::Ok(g) => g,
