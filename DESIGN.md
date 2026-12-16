@@ -278,7 +278,7 @@ Surfaces rely on 1px borders (`#e1e4e9` light, `#242429` dark) rather than heavy
 ## Do's and Don'ts
 
 - Do keep provider identity in icons and card titles rather than per-provider color tints; reserve color exclusively for quota status.
-- Do normalize every quota bar and concentric ring to percentage remaining with a pace tick when a window is active.
+- Do normalize every quota bar and concentric ring to percentage remaining with a pace tick when a window is active. A window that reset and has not been read since shows a dash and a grey bar, and one the vendor switched off shows the reason in place of its bar; neither counts in the rings.
 - Do hide secondary details (exact reset timestamp, run-out forecast, status label) inside hover tooltips.
 - Don't introduce scrolling or fixed monospace tables; scale grid density and zoom to fit the viewport.
 - Don't use decorative borders or heavy drop shadows in dark mode.
