@@ -36,11 +36,12 @@ Optional, `%APPDATA%\agent-usage\config.toml`:
 ```toml
 claude_dirs = ["C:/Users/you/.claude-work"]  # extra Claude accounts
 antigravity = false                           # skip Antigravity
+antigravity_secs = 60                         # Antigravity interval, minimum 30
 refresh_secs = 20                             # minimum 15
 share_port = 47321                            # read-only snapshot on 127.0.0.1
 ```
 
-Menu > Settings > **Refresh interval** (Auto, 2, 5, 10, 15 or 20 min) is how often Claude is read: Auto is every 12 min (every 4 while less than 20% of the 5-hour quota is left), so 15 and 20 are slower, and 2 min is the floor, as Anthropic rate-limits frequent usage checks. It changes Claude only; the others stay at every minute or less.
+Menu > Settings > **Refresh interval** (Auto, 2, 5, 10, 15 or 20 min) is how often Claude is read: Auto is every 12 min (every 4 while less than 20% of the 5-hour quota is left), so 15 and 20 are slower, and 2 min is the floor, as Anthropic rate-limits frequent usage checks. It changes Claude only; Antigravity follows `antigravity_secs` (60 s by default, 30 minimum) and the others follow `refresh_secs`.
 
 Menu > Settings > **Usage log** (off by default) appends each change in a window to `%LOCALAPPDATA%\agent-usage\usage-log.jsonl`.
 

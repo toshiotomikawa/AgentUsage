@@ -24,8 +24,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Minimum seconds between `agy -p /usage` runs (each launch spawns a ~165 MB CLI process).
-const MIN_INTERVAL_SECS: u64 = 30;
+/// Default and minimum seconds between `agy -p /usage` runs (each launch spawns a ~230 MB CLI process).
+pub(crate) const DEFAULT_INTERVAL_SECS: u64 = 60;
+pub(crate) const MIN_INTERVAL_SECS: u64 = 30;
 
 /// Initial and maximum pause after `agy` reports it is not signed in.
 const INITIAL_AUTH_BACKOFF: Duration = Duration::from_secs(5 * 60);
@@ -71,13 +72,13 @@ enum UsageError {
     Failed,
 }
 
-pub fn source() -> Source {
+pub fn source(interval_secs: u64) -> Source {
     let backoff = Arc::new(Mutex::new(AuthBackoff::default()));
     Source {
         key: "antigravity".into(),
         provider: Provider::Antigravity,
         fetch: Arc::new(move || fetch_with(&backoff, Instant::now, run_usage)),
-        min_interval: Some(MIN_INTERVAL_SECS),
+        min_interval: Some(interval_secs.max(MIN_INTERVAL_SECS)),
         optional: false,
         // agy takes a few seconds to answer: show its last reading at once on launch.
         remember: true,
@@ -425,8 +426,10 @@ mod tests {
     }
 
     #[test]
-    fn polls_every_30_seconds() {
-        assert_eq!(source().min_interval, Some(30));
+    fn polls_every_minute_by_default_and_clamps_to_minimum() {
+        assert_eq!(source(DEFAULT_INTERVAL_SECS).min_interval, Some(60));
+        assert_eq!(source(30).min_interval, Some(30));
+        assert_eq!(source(10).min_interval, Some(30));
     }
 
     #[test]

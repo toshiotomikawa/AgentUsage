@@ -2,7 +2,7 @@
 //! the local sign-in of an agent CLI and ask that vendor's own endpoint for the remaining quota;
 //! those tokens never leave this process except to their own vendor.
 
-mod antigravity;
+pub(crate) mod antigravity;
 mod claude;
 mod codex;
 mod cursor;
@@ -51,7 +51,7 @@ pub fn discover(cfg: &Config) -> Vec<Source> {
     out.push(cursor::source());
     out.push(opencode::source());
     if cfg.antigravity {
-        out.push(antigravity::source());
+        out.push(antigravity::source(cfg.antigravity_secs));
     }
     out
 }
