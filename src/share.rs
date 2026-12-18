@@ -253,3 +253,52 @@ mod tests {
         assert_eq!(card["groups"][0]["message"], "claude não respondeu");
     }
 }
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+    use crate::model::{Group, Provider, Window};
+
+    fn account(key: &str, provider: Provider, name: Option<&str>) -> Account {
+        Account {
+            key: key.into(),
+            provider,
+            title: None,
+            account: name.map(Into::into),
+            reading: Reading::Ok(vec![Group {
+                name: String::new(),
+                windows: vec![Window::new("Semanal", 0.5).length_mins(10_080)],
+                note: None,
+                tip: None,
+            }]),
+            fetched_at: Some(chrono::Utc::now()),
+            error: None,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn hiding_works_on_the_merged_card_not_on_a_single_folder() {
+        let accs = [
+            account("c1", Provider::Claude, Some("account-1")),
+            account("c2", Provider::Claude, Some("account-2")),
+            account("codex", Provider::Codex, None),
+        ];
+        let keys = |hidden: &[String]| -> Vec<String> {
+            snapshot(&accs, hidden)["cards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["key"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(keys(&[]), ["codex", "claude"]);
+        assert_eq!(keys(&["claude".into()]), ["codex"]);
+        assert_eq!(keys(&["c1".into()]), ["codex", "claude"]);
+        let all = snapshot(&accs, &[]);
+        let merged = &all["cards"][1];
+        assert_eq!(merged["groups"].as_array().unwrap().len(), 2);
+        assert_eq!(merged["state"], "ok");
+        assert_eq!(merged["failed"], false);
+    }
+}

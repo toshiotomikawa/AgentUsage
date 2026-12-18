@@ -938,3 +938,200 @@ mod fallback_tests {
         assert_eq!(age(2 * 86_400 + 4 * 3600 + 59), "há 2d 4h");
     }
 }
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+    use chrono::Duration as D;
+
+    fn now() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_930_000_000, 0).unwrap()
+    }
+
+    /// `rem` left, resetting in `left_mins` of a `len_mins` window.
+    fn timed(rem: f32, left_mins: i64, len_mins: u64) -> Window {
+        Window::new("x", rem)
+            .resets(Some(now() + D::minutes(left_mins)))
+            .length_mins(len_mins)
+    }
+
+    fn account(
+        key: &str,
+        provider: Provider,
+        name: Option<&str>,
+        reading: Reading,
+        at: i64,
+    ) -> Account {
+        Account {
+            key: key.into(),
+            provider,
+            title: None,
+            account: name.map(Into::into),
+            reading,
+            fetched_at: Some(now() + D::minutes(at)),
+            error: None,
+            note: None,
+        }
+    }
+
+    fn one(windows: Vec<Window>) -> Reading {
+        Reading::Ok(vec![Group {
+            name: String::new(),
+            windows,
+            note: None,
+            tip: None,
+        }])
+    }
+
+    #[test]
+    fn bar_colours_change_at_their_exact_thresholds() {
+        let n = now();
+        assert_eq!(Window::new("x", 0.005).status(n), Status::Critical);
+        assert_eq!(Window::new("x", 0.0049).status(n), Status::Empty);
+        // Near the end of a window, on pace: only the level decides.
+        assert_eq!(timed(0.10, 50, 1000).status(n), Status::Ok);
+        assert_eq!(timed(0.099, 50, 1000).status(n), Status::Critical);
+        // With a timer, falling more than 15 points behind pace warns.
+        assert_eq!(timed(0.44, 600, 1000).status(n), Status::Warning);
+        assert_eq!(timed(0.46, 600, 1000).status(n), Status::Ok);
+        // A low level on pace does not warn while a timer runs.
+        assert_eq!(timed(0.20, 300, 1000).status(n), Status::Ok);
+        // Without a timer (no reset, or no length), a quarter or less warns.
+        assert_eq!(Window::new("x", 0.25).status(n), Status::Warning);
+        assert_eq!(Window::new("x", 0.26).status(n), Status::Ok);
+        let no_length = Window::new("x", 0.20).resets(Some(n + D::minutes(10)));
+        assert_eq!(no_length.status(n), Status::Warning);
+    }
+
+    #[test]
+    fn a_window_is_idle_only_when_full_and_its_timer_has_not_started() {
+        let n = now();
+        assert!(Window::new("x", 0.995).idle(n));
+        assert!(!Window::new("x", 0.994).idle(n));
+        assert!(timed(1.0, 298, 300).idle(n));
+        assert!(!timed(1.0, 296, 300).idle(n));
+        // A reset already behind it: nothing to count down.
+        assert!(timed(1.0, -5, 300).idle(n));
+        assert!(!timed(0.9, -5, 300).idle(n));
+    }
+
+    #[test]
+    fn a_window_up_to_a_day_is_hours_up_to_eight_days_a_week_and_longer_a_month() {
+        let p = |mins: u64| Window::new("x", 0.5).length_mins(mins).period();
+        assert_eq!(p(300), Period::Hours);
+        assert_eq!(p(1440), Period::Hours);
+        assert_eq!(p(1441), Period::Week);
+        assert_eq!(p(8 * 1440), Period::Week);
+        assert_eq!(p(8 * 1440 + 1), Period::Month);
+        assert_eq!(Window::new("x", 0.5).period(), Period::Month);
+    }
+
+    #[test]
+    fn the_age_note_switches_units_at_the_hour_and_the_day() {
+        let n = now();
+        let age = |mins: i64| age_note(Some(n - D::minutes(mins)), n);
+        assert_eq!(age(59), "há 59 min");
+        assert_eq!(age(60), "há 1h 0m");
+        assert_eq!(age(1439), "há 23h 59m");
+        assert_eq!(age(1440), "há 1d 0h");
+        // A clock that ran ahead still says a minute, never zero or less.
+        assert_eq!(age(-3), "há 1 min");
+        assert_eq!(age_note(None, n), "há 0 min");
+    }
+
+    #[test]
+    fn only_accounts_without_a_subscription_hide_unless_turned_back_on() {
+        let gone = account(
+            "a",
+            Provider::Codex,
+            None,
+            Reading::Unavailable(INACTIVE.into()),
+            0,
+        );
+        let down = account(
+            "b",
+            Provider::Codex,
+            None,
+            Reading::Unavailable("sem conexão".into()),
+            0,
+        );
+        let keys = |shown: &[String]| -> Vec<String> {
+            visible(&[gone.clone(), down.clone()], shown)
+                .into_iter()
+                .map(|a| a.key)
+                .collect()
+        };
+        assert_eq!(keys(&[]), ["b"]);
+        assert_eq!(keys(&["a".into()]), ["a", "b"]);
+    }
+
+    #[test]
+    fn twin_folders_read_at_the_same_moment_keep_the_first_and_the_card_takes_the_newest_time() {
+        let accs = [
+            account(
+                "c1",
+                Provider::Claude,
+                Some("account-1"),
+                one(vec![Window::new("5 horas", 0.5)]),
+                10,
+            ),
+            account(
+                "c2",
+                Provider::Claude,
+                Some("account-1"),
+                one(vec![Window::new("5 horas", 0.4)]),
+                10,
+            ),
+            account(
+                "c3",
+                Provider::Claude,
+                Some("account-2"),
+                one(vec![Window::new("5 horas", 0.9)]),
+                30,
+            ),
+            account(
+                "c4",
+                Provider::Claude,
+                Some("account-3"),
+                Reading::Unavailable("sem login".into()),
+                99,
+            ),
+        ];
+        let card = &merge_claude(&accs, now() + D::minutes(31))[0];
+        let Reading::Ok(groups) = &card.reading else {
+            panic!()
+        };
+        assert_eq!(groups.len(), 3);
+        assert!((groups[0].windows[0].remaining - 0.5).abs() < 1e-6);
+        // The card is as new as its newest readable account; one that cannot be read adds no time.
+        assert_eq!(card.fetched_at, Some(now() + D::minutes(30)));
+    }
+
+    #[test]
+    fn a_switched_off_bar_comes_back_only_when_a_window_longer_than_a_day_renews() {
+        let n = now();
+        let daily = |left| timed(0.5, left, 1440);
+        let weekly = |left| timed(0.2, left, 10_080);
+        let failed = |windows| Account {
+            error: Some("agy não respondeu".into()),
+            ..account("agy", Provider::Antigravity, None, one(windows), -10)
+        };
+        let shown = |windows| -> Vec<(bool, bool)> {
+            merge_claude(&[failed(windows)], n)[0]
+                .windows()
+                .map(|w| (w.off, w.awaiting))
+                .collect()
+        };
+        let off = || Window::new("5 horas", 1.0).length_mins(300).off();
+        // A daily window renewing is not the weekly renewal: the bar stays off.
+        assert_eq!(
+            shown(vec![off(), daily(-1), weekly(600)]),
+            [(true, false), (false, true), (false, false)]
+        );
+        // The week renewing lifts it: its level is unknown until the next read.
+        assert_eq!(
+            shown(vec![off(), daily(600), weekly(-1)]),
+            [(false, true), (false, false), (false, true)]
+        );
+    }
+}

@@ -126,3 +126,52 @@ mod tests {
         assert_eq!(old.refresh_mins, None);
     }
 }
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+
+    #[test]
+    fn turning_an_account_back_on_also_shows_its_card_and_off_leaves_the_card_alone() {
+        let mut p = Prefs {
+            hidden: vec!["claude".into()],
+            ..Prefs::default()
+        };
+        assert!(!p.shows_inactive("c1", "claude"));
+        p.toggle_inactive("c1", "claude");
+        assert_eq!(p.shown, ["c1"]);
+        assert!(p.hidden.is_empty());
+        assert!(p.shows_inactive("c1", "claude"));
+        p.toggle_inactive("c1", "claude");
+        assert!(p.shown.is_empty() && p.hidden.is_empty());
+        // On but its card hidden counts as off: turning it on again lists it once.
+        p.shown.push("c1".into());
+        p.hidden.push("claude".into());
+        assert!(!p.shows_inactive("c1", "claude"));
+        p.toggle_inactive("c1", "claude");
+        assert_eq!(p.shown, ["c1"]);
+        assert!(p.hidden.is_empty());
+        // Hiding a card and hiding it again shows it.
+        p.toggle_card("codex");
+        assert_eq!(p.hidden, ["codex"]);
+        p.toggle_card("codex");
+        assert!(p.hidden.is_empty());
+    }
+
+    #[test]
+    fn a_refresh_interval_written_by_hand_steps_to_the_next_one_offered() {
+        let next = |from: Option<u32>| {
+            let mut p = Prefs {
+                refresh_mins: from,
+                ..Prefs::default()
+            };
+            p.cycle_refresh();
+            p.refresh_mins
+        };
+        assert_eq!(next(Some(1)), Some(2));
+        assert_eq!(next(Some(7)), Some(10));
+        assert_eq!(next(Some(15)), Some(20));
+        assert_eq!(next(Some(20)), None);
+        assert_eq!(next(Some(25)), None);
+    }
+}

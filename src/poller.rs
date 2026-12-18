@@ -995,3 +995,496 @@ mod tests {
         assert_eq!(*reads.lock().unwrap(), 3);
     }
 }
+
+#[cfg(test)]
+pub(crate) mod replay {
+    //! Replays timestamped events against the polling state on a fake clock and reads back,
+    //! after each one, what the window draws, what the phone snapshot holds and what the usage
+    //! log writes. Every reading here is made up.
+    use super::{Shared, account_from, apply, just_reset};
+    use crate::model::{Account, Group, Provider, Reading, Window, merge_claude, visible};
+    use crate::prefs::Prefs;
+    use crate::providers::{Fetched, Source};
+    use chrono::{DateTime, Duration as D, Utc};
+    use serde_json::Value;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    /// The fake clock: `mins` minutes after a fixed instant.
+    pub(crate) fn at(mins: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(1_930_000_000, 0).unwrap() + D::minutes(mins)
+    }
+
+    pub(crate) fn source(key: &str, provider: Provider, account: Option<&str>) -> Source {
+        Source {
+            key: key.into(),
+            provider,
+            fetch: Arc::new(|| Err("x".into())),
+            min_interval: None,
+            optional: false,
+            remember: false,
+            account: account.map(Into::into),
+            identity: None,
+        }
+    }
+
+    pub(crate) fn five(rem: f32, resets: Option<DateTime<Utc>>) -> Window {
+        Window::new("5 horas", rem).length_mins(300).resets(resets)
+    }
+
+    pub(crate) fn week(rem: f32, resets: Option<DateTime<Utc>>) -> Window {
+        Window::new("Semanal", rem)
+            .length_mins(10_080)
+            .resets(resets)
+    }
+
+    pub(crate) fn group(name: &str, windows: Vec<Window>) -> Group {
+        Group {
+            name: name.into(),
+            windows,
+            note: None,
+            tip: None,
+        }
+    }
+
+    pub(crate) enum Ev {
+        /// A good read of the source with this key.
+        Read(&'static str, Vec<Group>),
+        /// A failed read of the source with this key, and why.
+        Fail(&'static str, String),
+        /// The user hides a card from the menu.
+        Hide(&'static str),
+        /// The user shows a hidden card again.
+        Unhide(&'static str),
+        /// The user turns back on an account that hid itself (source key, card key).
+        TurnOn(&'static str, &'static str),
+        /// Only time passes.
+        Tick,
+    }
+
+    /// One card as the window draws it.
+    #[derive(Debug)]
+    pub(crate) struct Card {
+        pub key: String,
+        /// "ok", "loading" or "unavailable: <why>".
+        pub state: String,
+        pub note: Option<String>,
+        pub error: Option<String>,
+        pub groups: Vec<CardGroup>,
+        /// The rings: hours, week, month.
+        pub rings: [Option<String>; 3],
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct CardGroup {
+        pub name: String,
+        pub note: Option<String>,
+        pub tip: Option<String>,
+        /// "<label>=<level>/<status>", "<label>=awaiting" or "<label>=off".
+        pub bars: Vec<String>,
+    }
+
+    /// One card as the phone snapshot holds it.
+    #[derive(Debug)]
+    pub(crate) struct PhoneCard {
+        pub key: String,
+        pub state: String,
+        pub message: Option<String>,
+        pub failed: bool,
+        pub age_secs: Option<i64>,
+        pub note: Option<String>,
+        pub groups: Vec<PhoneGroup>,
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct PhoneGroup {
+        pub name: String,
+        pub failed: bool,
+        pub note: Option<String>,
+        pub message: Option<String>,
+        /// "<label>=<level>", then " off" or " resets+<minutes>m".
+        pub bars: Vec<String>,
+    }
+
+    /// What every consumer shows right after one event.
+    #[derive(Debug)]
+    pub(crate) struct Frame {
+        pub at: DateTime<Utc>,
+        pub window: Vec<Card>,
+        pub phone: Vec<PhoneCard>,
+        /// The usage log lines written by this event, as "<group>/<window>=<level>[ off]".
+        pub log: Vec<String>,
+        /// Sources the poller reads again at once because a reset just passed.
+        pub reread: Vec<String>,
+    }
+
+    impl Frame {
+        pub fn keys(&self) -> Vec<&str> {
+            self.window.iter().map(|c| c.key.as_str()).collect()
+        }
+
+        pub fn phone_keys(&self) -> Vec<&str> {
+            self.phone.iter().map(|c| c.key.as_str()).collect()
+        }
+
+        pub fn card(&self, key: &str) -> &Card {
+            self.window
+                .iter()
+                .find(|c| c.key == key)
+                .unwrap_or_else(|| panic!("no card {key} at {}: {:?}", self.at, self.keys()))
+        }
+
+        pub fn phone(&self, key: &str) -> &PhoneCard {
+            self.phone
+                .iter()
+                .find(|c| c.key == key)
+                .unwrap_or_else(|| panic!("no phone card {key} at {}", self.at))
+        }
+
+        /// The bars of a card's only (or first) group.
+        pub fn bars(&self, key: &str) -> Vec<&str> {
+            let card = self.card(key);
+            card.groups
+                .first()
+                .map(|g| g.bars.iter().map(String::as_str).collect())
+                .unwrap_or_default()
+        }
+
+        pub fn phone_bars(&self, key: &str) -> Vec<&str> {
+            self.phone(key)
+                .groups
+                .first()
+                .map(|g| g.bars.iter().map(String::as_str).collect())
+                .unwrap_or_default()
+        }
+    }
+
+    /// No usage log: for replays that only look at the window and the phone.
+    pub(crate) fn no_log(_: &Source, _: &Fetched, _: DateTime<Utc>) -> Vec<Value> {
+        Vec::new()
+    }
+
+    /// Run `steps` in order against fresh state for `sources`. `log` stands for the usage log:
+    /// it gets every good reading with its time and returns the lines it wrote.
+    pub(crate) fn run(
+        sources: &[Source],
+        steps: Vec<(DateTime<Utc>, Ev)>,
+        mut log: impl FnMut(&Source, &Fetched, DateTime<Utc>) -> Vec<Value>,
+    ) -> Vec<Frame> {
+        let mut s = Shared::default();
+        s.accounts = sources.iter().map(|src| account_from(src, None)).collect();
+        let mut prefs = Prefs::default();
+        let mut tried: HashMap<String, DateTime<Utc>> = HashMap::new();
+        let find = |key: &str| {
+            sources
+                .iter()
+                .find(|s| s.key == key)
+                .unwrap_or_else(|| panic!("no source {key}"))
+        };
+        let mut frames = Vec::new();
+        let mut last = None;
+        for (now, ev) in steps {
+            assert!(last.is_none_or(|l| l <= now), "steps out of order");
+            last = Some(now);
+            let mut written = Vec::new();
+            match ev {
+                Ev::Read(key, groups) => {
+                    let src = find(key);
+                    let f = Fetched {
+                        groups,
+                        account: None,
+                        title: None,
+                    };
+                    written = log(src, &f, now);
+                    apply(&mut s, src, Ok(f));
+                    // The read lands on the fake clock, not the real one.
+                    let acc = s.accounts.iter_mut().find(|a| a.key == key).unwrap();
+                    acc.fetched_at = Some(now);
+                    s.own.insert(key.into(), now);
+                    tried.insert(key.into(), now);
+                }
+                Ev::Fail(key, why) => {
+                    apply(&mut s, find(key), Err(why));
+                    tried.insert(key.into(), now);
+                }
+                Ev::Hide(card) => {
+                    assert!(!prefs.hidden.iter().any(|k| k == card));
+                    prefs.toggle_card(card);
+                }
+                Ev::Unhide(card) => {
+                    assert!(prefs.hidden.iter().any(|k| k == card));
+                    prefs.toggle_card(card);
+                }
+                Ev::TurnOn(account, card) => prefs.toggle_inactive(account, card),
+                Ev::Tick => {}
+            }
+            frames.push(Frame {
+                at: now,
+                window: window(&s.accounts, &prefs, now),
+                phone: phone(&s.accounts, &prefs, now),
+                log: written.iter().map(line).collect(),
+                reread: s
+                    .accounts
+                    .iter()
+                    .filter(|a| just_reset(a, tried.get(&a.key).copied(), now))
+                    .map(|a| a.key.clone())
+                    .collect(),
+            });
+        }
+        frames
+    }
+
+    /// The cards the window draws, as `ui::Dashboard::show` picks them, by key.
+    fn window(accounts: &[Account], prefs: &Prefs, now: DateTime<Utc>) -> Vec<Card> {
+        let showing = visible(accounts, &prefs.shown);
+        let mut cards: Vec<Card> = merge_claude(&showing, now)
+            .iter()
+            .filter(|a| !prefs.hidden.contains(&a.key))
+            .map(|a| Card {
+                key: a.key.clone(),
+                state: match &a.reading {
+                    Reading::Loading => "loading".into(),
+                    Reading::Unavailable(r) => format!("unavailable: {r}"),
+                    Reading::Ok(_) => "ok".into(),
+                },
+                note: a.note.clone(),
+                error: a.error.clone(),
+                groups: match &a.reading {
+                    Reading::Ok(groups) => groups
+                        .iter()
+                        .map(|g| CardGroup {
+                            name: g.name.clone(),
+                            note: g.note.clone(),
+                            tip: g.tip.clone(),
+                            bars: g.windows.iter().map(|w| bar(w, now)).collect(),
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                },
+                rings: a.by_period(now).map(|w| w.map(|w| bar(w, now))),
+            })
+            .collect();
+        cards.sort_by(|a, b| a.key.cmp(&b.key));
+        cards
+    }
+
+    fn bar(w: &Window, now: DateTime<Utc>) -> String {
+        let level = if w.awaiting {
+            "awaiting".to_string()
+        } else if w.off {
+            "off".to_string()
+        } else {
+            let status = format!("{:?}", w.status(now)).to_lowercase();
+            format!("{:.2}/{status}", w.remaining)
+        };
+        format!("{}={level}", w.label)
+    }
+
+    /// The phone snapshot as the share server sends it at `now`. The snapshot reads the real
+    /// clock, so the readings are moved by the gap between it and the fake one, and every time
+    /// read back is taken relative to the snapshot's own `now`.
+    fn phone(accounts: &[Account], prefs: &Prefs, now: DateTime<Utc>) -> Vec<PhoneCard> {
+        let showing = visible(accounts, &prefs.shown);
+        let by = Utc::now() - now;
+        let moved: Vec<Account> = showing
+            .into_iter()
+            .map(|mut a| {
+                a.fetched_at = a.fetched_at.map(|t| t + by);
+                if let Reading::Ok(groups) = &mut a.reading {
+                    for w in groups.iter_mut().flat_map(|g| g.windows.iter_mut()) {
+                        w.resets_at = w.resets_at.map(|t| t + by);
+                    }
+                }
+                a
+            })
+            .collect();
+        let snap = crate::share::snapshot(&moved, &prefs.hidden);
+        let time = |v: &Value| {
+            DateTime::parse_from_rfc3339(v.as_str().unwrap())
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let snap_now = time(&snap["now"]);
+        let text = |v: &Value| v.as_str().map(String::from);
+        let mut cards: Vec<PhoneCard> = snap["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| PhoneCard {
+                key: c["key"].as_str().unwrap().into(),
+                state: c["state"].as_str().unwrap().into(),
+                message: text(&c["message"]),
+                failed: c["failed"].as_bool().unwrap(),
+                age_secs: c["age_secs"].as_i64(),
+                note: text(&c["note"]),
+                groups: c["groups"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|g| PhoneGroup {
+                        name: g["name"].as_str().unwrap().into(),
+                        failed: g["failed"].as_bool().unwrap(),
+                        note: text(&g["note"]),
+                        message: text(&g["message"]),
+                        bars: g["windows"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|w| {
+                                let mut b = format!(
+                                    "{}={:.2}",
+                                    w["label"].as_str().unwrap(),
+                                    w["remaining"].as_f64().unwrap()
+                                );
+                                if w["off"] == true {
+                                    b.push_str(" off");
+                                }
+                                if !w["resets_at"].is_null() {
+                                    let ms = (time(&w["resets_at"]) - snap_now).num_milliseconds();
+                                    b.push_str(&format!(
+                                        " resets+{}m",
+                                        (ms as f64 / 60_000.0).round() as i64
+                                    ));
+                                }
+                                b
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        cards.sort_by(|a, b| a.key.cmp(&b.key));
+        cards
+    }
+
+    fn line(v: &Value) -> String {
+        let mut s = format!(
+            "{}/{}={:.2}",
+            v["group"].as_str().unwrap_or(""),
+            v["window"].as_str().unwrap_or(""),
+            v["remaining"].as_f64().unwrap_or(-1.0)
+        );
+        if v["off"] == true {
+            s.push_str(" off");
+        }
+        s
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+    use crate::model::{Group, Window};
+    use crate::poller::replay::source;
+
+    fn read(key: &str, provider: Provider, name: Option<&str>, mins: i64, rem: f32) -> Account {
+        Account {
+            key: key.into(),
+            provider,
+            title: None,
+            account: name.map(Into::into),
+            reading: Reading::Ok(vec![Group {
+                name: String::new(),
+                windows: vec![Window::new("5 horas", rem)],
+                note: None,
+                tip: None,
+            }]),
+            fetched_at: Some(crate::poller::replay::at(mins)),
+            error: None,
+            note: None,
+        }
+    }
+
+    fn level(s: &Shared, key: &str) -> f32 {
+        s.accounts
+            .iter()
+            .find(|a| a.key == key)
+            .unwrap()
+            .windows()
+            .next()
+            .unwrap()
+            .remaining
+    }
+
+    #[test]
+    fn a_folder_takes_only_a_newer_reading_of_the_same_account_and_provider() {
+        let me = source("me", Provider::Claude, None);
+        let mut s = Shared::default();
+        s.accounts = vec![
+            read("me", Provider::Claude, Some("account-1"), 10, 0.5),
+            read("older", Provider::Claude, Some("account-1"), 5, 0.1),
+            read("other-name", Provider::Claude, Some("account-2"), 20, 0.2),
+            read("other-vendor", Provider::Codex, Some("account-1"), 30, 0.3),
+        ];
+        adopt_twin(&mut s, &me);
+        assert!((level(&s, "me") - 0.5).abs() < 1e-6);
+        let mut newer = read("newer", Provider::Claude, Some("account-1"), 15, 0.4);
+        newer.error = Some("sem conexão".into());
+        s.accounts.push(newer);
+        s.accounts.push(read(
+            "newest",
+            Provider::Claude,
+            Some("account-1"),
+            16,
+            0.35,
+        ));
+        adopt_twin(&mut s, &me);
+        assert!((level(&s, "me") - 0.35).abs() < 1e-6);
+        assert_eq!(
+            s.accounts[0].fetched_at,
+            Some(crate::poller::replay::at(16))
+        );
+        // With no account name there is nothing to match.
+        s.accounts[0].account = None;
+        s.accounts
+            .push(read("latest", Provider::Claude, Some("account-1"), 50, 0.9));
+        adopt_twin(&mut s, &me);
+        assert!((level(&s, "me") - 0.35).abs() < 1e-6);
+    }
+
+    #[test]
+    fn only_a_twin_of_the_same_account_and_provider_being_read_holds_a_folder_back() {
+        let me = source("me", Provider::Claude, None);
+        let mut s = Shared::default();
+        s.accounts = vec![
+            read("me", Provider::Claude, Some("account-1"), 0, 0.5),
+            read("account-2", Provider::Claude, Some("account-2"), 0, 0.5),
+            read("codex", Provider::Codex, Some("account-1"), 0, 0.5),
+            read("twin", Provider::Claude, Some("account-1"), 0, 0.5),
+        ];
+        s.fetching.insert("me".into(), Instant::now());
+        s.fetching.insert("account-2".into(), Instant::now());
+        s.fetching.insert("codex".into(), Instant::now());
+        assert!(!twin_fetching(&s, &me));
+        s.fetching.insert("twin".into(), Instant::now());
+        assert!(twin_fetching(&s, &me));
+    }
+
+    #[test]
+    fn an_extra_account_survives_a_passing_failure_but_not_a_lasting_one() {
+        let mut src = source("x", Provider::Claude, None);
+        src.optional = true;
+        let mut s = Shared::default();
+        s.accounts.push(account_from(&src, None));
+        apply(
+            &mut s,
+            &src,
+            Ok(crate::providers::Fetched {
+                groups: vec![Group {
+                    name: String::new(),
+                    windows: vec![Window::new("5 horas", 0.5)],
+                    note: None,
+                    tip: None,
+                }],
+                account: None,
+                title: None,
+            }),
+        );
+        apply(&mut s, &src, Err(crate::providers::status_error(429)));
+        assert_eq!(s.accounts.len(), 1);
+        assert!(matches!(s.accounts[0].reading, Reading::Ok(_)));
+        assert!(s.accounts[0].error.is_some());
+        apply(&mut s, &src, Err("não conectado".into()));
+        assert!(s.accounts.is_empty());
+    }
+}

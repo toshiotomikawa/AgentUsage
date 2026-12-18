@@ -622,3 +622,60 @@ mod tests {
         assert_eq!(hex(&[0x0a, 0xff]), "0aff");
     }
 }
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+
+    #[test]
+    fn versions_compare_by_number_part_by_part() {
+        assert!(newer("0.1.10", "0.1.9"));
+        assert!(!newer("0.1.9", "0.1.10"));
+        assert!(newer("V0.2.0", "0.1.9"));
+        assert!(newer(" v1.0.0 ", "0.9"));
+        // Missing parts are zeros.
+        assert!(!newer("0.1", "0.1.0"));
+        assert!(!newer("0.1.0", "0.1"));
+        assert!(newer("0.1.0.1", "0.1"));
+        // Pre-release and build tags are ignored.
+        assert!(newer("0.2.0+build.5", "0.1.99"));
+        assert!(!newer("0.1.8-rc.9", "0.1.8"));
+        // A part that is not a number counts as zero.
+        assert!(!newer("garbage", "0.0.0"));
+        assert!(newer("1.0.0", "garbage"));
+    }
+
+    #[test]
+    fn an_automatic_check_moves_the_state_only_on_news() {
+        let c = Checker::new();
+        let found = || State::Available("9.9.9".into(), RELEASES.into(), None);
+        assert!(!c.learn(State::UpToDate));
+        assert!(!c.learn(State::Failed));
+        assert_eq!(c.state(), State::Idle);
+        assert!(c.learn(found()));
+        // The same release again is no change, and a failed check keeps it.
+        assert!(!c.learn(found()));
+        assert!(!c.learn(State::Failed));
+        assert_eq!(c.state(), found());
+        // Withdrawn: back to idle.
+        assert!(c.learn(State::UpToDate));
+        assert_eq!(c.state(), State::Idle);
+        // A check or install the user started is never overwritten.
+        for busy in [State::Checking, State::Installing, State::Ready] {
+            *c.state.lock().unwrap() = busy.clone();
+            assert!(!c.learn(found()));
+            assert_eq!(c.state(), busy);
+        }
+    }
+
+    #[test]
+    fn a_release_opens_only_this_repositorys_pages() {
+        let v = serde_json::json!({"tag_name": "V0.9.0", "html_url": "https://example.com/x"});
+        assert_eq!(
+            release(&v, "0.1.8"),
+            State::Available("0.9.0".into(), RELEASES.into(), None)
+        );
+        assert_eq!(release(&v, "0.9.0"), State::UpToDate);
+        assert_eq!(release(&serde_json::json!({}), "0.1.8"), State::Failed);
+    }
+}
