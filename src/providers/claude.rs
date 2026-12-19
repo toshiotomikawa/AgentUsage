@@ -397,6 +397,8 @@ fn parse(state: &Value, now: DateTime<Utc>) -> Option<Fetched> {
             .and_then(Value::as_str)
             .map(email_local_part),
         title: None,
+        id: Some(crate::fit::opaque(account)),
+        plan: None,
     })
 }
 
@@ -483,6 +485,18 @@ mod tests {
             },
         );
         (result, asked.into_inner())
+    }
+
+    #[test]
+    fn a_reading_carries_an_opaque_id_of_its_account() {
+        let now = Utc::now();
+        let a = parse(&state(now), now).unwrap().id.expect("an id");
+        assert_eq!(a, crate::fit::opaque("u1"));
+        let mut other = state(now);
+        other["oauthAccount"]["accountUuid"] = json!("u2");
+        other["cachedUsageUtilization"]["accountUuid"] = json!("u2");
+        let b = parse(&other, now).unwrap().id.expect("an id");
+        assert_ne!(a, b);
     }
 
     /// Reads every real Claude folder through the installed program (no model turn); prints only

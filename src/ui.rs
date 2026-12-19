@@ -2,6 +2,7 @@
 //! so spacing, motion and color stay exact.
 
 use crate::anim::{Tweens, ease_in_out, ease_out_cubic};
+use crate::fit::{Fit, Shift};
 use crate::i18n::Lang;
 use crate::icons;
 use crate::model::{Account, Provider, Reading, Status, Window};
@@ -763,7 +764,7 @@ impl Dashboard {
             .map(|i| 1.0 - i as f32 * 0.05)
             .find(|&z| {
                 let r = Rect::from_min_size(full.min, full.size() * zoom / z);
-                let g = Grid::plan(&cards, r);
+                let g = Grid::plan(&cards, r, f.now);
                 g.total_h <= g.avail_h
             })
             .unwrap_or(0.5);
@@ -781,7 +782,7 @@ impl Dashboard {
             rows,
             total_h,
             avail_h,
-        } = Grid::plan(&cards, full);
+        } = Grid::plan(&cards, full, f.now);
         // The cards sit halfway between the top of the window and its middle (the button row
         // above them always fits).
         let offset = (((avail_h - total_h) / 2.0 - BTN_GAP - CIRCLE) / 2.0).max(0.0);
@@ -1181,6 +1182,11 @@ impl Dashboard {
                         self.row(ui, &ctx, &format!("bar:{}:{gi}:{wi}", acc.key), w, row);
                         y += m.row;
                         row_i += 1;
+                        if let Some(fit) = &w.fit {
+                            let id = format!("fit:{}:{gi}:{wi}", acc.key);
+                            fit_lines(ui, &ctx, &id, fit, w.resets_at, row);
+                            y += lines_under(w, f.now) as f32 * FIT_H;
+                        }
                     }
                 }
             }
@@ -1478,7 +1484,7 @@ struct Grid {
 }
 
 impl Grid {
-    fn plan(cards: &[&Account], full: Rect) -> Grid {
+    fn plan(cards: &[&Account], full: Rect, now: DateTime<Utc>) -> Grid {
         let outer = (full.width() * 0.045).clamp(16.0, 56.0);
         let content_w = (full.width() - outer * 2.0).min(1280.0);
         let left = full.center().x - content_w / 2.0;
@@ -1502,7 +1508,7 @@ impl Grid {
             let mut k = 1.0;
             loop {
                 let m = Metrics::at(k);
-                let (rows, total_h) = grid_rows(cards, cols, &m);
+                let (rows, total_h) = grid_rows(cards, cols, &m, now);
                 if total_h <= avail_h || k <= MIN_K {
                     return (cols, m, rows, total_h);
                 }
@@ -1538,11 +1544,19 @@ impl Grid {
     }
 }
 
-fn grid_rows(cards: &[&Account], cols: usize, m: &Metrics) -> (Vec<(f32, f32)>, f32) {
+fn grid_rows(
+    cards: &[&Account],
+    cols: usize,
+    m: &Metrics,
+    now: DateTime<Utc>,
+) -> (Vec<(f32, f32)>, f32) {
     let mut out = Vec::new();
     let mut y = 0.0;
     for chunk in cards.chunks(cols) {
-        let h = chunk.iter().map(|a| card_height(a, m)).fold(0.0, f32::max);
+        let h = chunk
+            .iter()
+            .map(|a| card_height(a, m, now))
+            .fold(0.0, f32::max);
         out.push((y, h));
         y += h + m.gap;
     }
@@ -1553,8 +1567,131 @@ fn grid_rows(cards: &[&Account], cols: usize, m: &Metrics) -> (Vec<(f32, f32)>, 
 /// Height of a group's note line.
 const NOTE_H: f32 = 22.0;
 
+/// Height of each line under a weekly bar about the 5-hour windows it holds.
+const FIT_H: f32 = 18.0;
+
+/// Lines under a bar: the windows it holds, and whether the week moved away from its usual.
+/// None once the week has renewed: the reading no longer tells either.
+fn lines_under(w: &Window, now: DateTime<Utc>) -> usize {
+    match w.fit {
+        Some(f) if w.resets_at.is_none_or(|t| t > now) => {
+            usize::from(f.left.is_some()) + usize::from(f.shift.is_some())
+        }
+        _ => 0,
+    }
+}
+
+/// Under a weekly bar: about how many full 5-hour windows the week still holds, and, for the
+/// rest of a week whose windows cost clearly more or less of it than usual, that it does.
+/// The time left in the week caps the windows at the frame's own time (`Fit::left_at`); once
+/// the week has renewed, nothing is said until the next reading (`lines_under`).
+fn fit_lines(
+    ui: &Ui,
+    c: &RowCtx<'_>,
+    id: &str,
+    fit: &Fit,
+    resets_at: Option<DateTime<Utc>>,
+    row: Rect,
+) {
+    let (p, a, lang) = (c.painter, c.alpha, c.lang);
+    let font = FontId::proportional(12.0);
+    let pct = |x: f32| (x * 100.0).round().max(1.0) as i32;
+    // The longest wording that fits the card, else the short one.
+    let fitting = |long: String, short: String, color: Color32| {
+        let g = p.layout_no_wrap(long, font.clone(), color);
+        if g.size().x <= row.width() {
+            g
+        } else {
+            p.layout_no_wrap(short, font.clone(), color)
+        }
+    };
+    let mut top = row.top() + 31.0;
+    let share = pct(fit.share);
+    if resets_at.is_some_and(|t| t <= c.now_utc) {
+        return;
+    }
+    if let Some(left) = fit.left_at(resets_at, c.now_utc) {
+        let (long, short) = windows_text(left.floor().max(0.0) as u32, lang);
+        let (long, short) = (capitalize(&long), capitalize(&short));
+        let muted = c.pal.muted.gamma_multiply(a * 0.8);
+        let g = fitting(long, short, muted);
+        let line = Rect::from_min_size(pos2(row.left(), top), vec2(g.size().x, FIT_H));
+        p.galley(pos2(row.left(), top), g, muted);
+        ui.interact(line, ui.scope_id().with(id), Sense::hover())
+            .on_hover_text(match lang {
+                Lang::Pt => format!(
+                    "Cada janela de 5 horas inteira gasta cerca de {share}% da semana, medido nas leituras desta conta."
+                ),
+                Lang::En => format!(
+                    "Each full 5-hour window takes about {share}% of the week, measured from this account's own readings."
+                ),
+            });
+        top += FIT_H;
+    }
+    let Some((shift, usual)) = fit.shift else {
+        return;
+    };
+    let warn = c.pal.status(Status::Warning).gamma_multiply(a);
+    let faster = shift == Shift::Faster;
+    let (long, short) = match (lang, faster) {
+        (Lang::Pt, true) => (
+            "Semana gastando mais rápido que o normal",
+            "Mais rápido que o normal",
+        ),
+        (Lang::Pt, false) => (
+            "Semana gastando mais devagar que o normal",
+            "Mais devagar que o normal",
+        ),
+        (Lang::En, true) => ("Week going faster than usual", "Faster than usual"),
+        (Lang::En, false) => ("Week going slower than usual", "Slower than usual"),
+    };
+    let g = fitting(long.into(), short.into(), warn);
+    let line = Rect::from_min_size(pos2(row.left(), top), vec2(g.size().x, FIT_H));
+    p.galley(pos2(row.left(), top), g, warn);
+    let usual = pct(usual);
+    ui.interact(line, ui.scope_id().with((id, "shift")), Sense::hover())
+        .on_hover_text(match lang {
+            Lang::Pt => format!(
+                "Uma janela de 5 horas inteira gasta cerca de {share}% da semana agora, contra cerca de {usual}% antes. O provedor pode ter mudado algo."
+            ),
+            Lang::En => format!(
+                "A full 5-hour window takes about {share}% of the week now, against about {usual}% before. The provider may have changed something."
+            ),
+        });
+}
+
+/// "About 4 full 5-hour windows left this week", and a shorter wording for narrow cards.
+fn windows_text(n: u32, lang: Lang) -> (String, String) {
+    match (lang, n) {
+        (Lang::Pt, 0) => (
+            "menos de 1 janela inteira de 5 horas".into(),
+            "menos de 1 janela de 5 h".into(),
+        ),
+        (Lang::Pt, 1) => (
+            "resta cerca de 1 janela inteira de 5 horas".into(),
+            "resta ~1 janela de 5 h".into(),
+        ),
+        (Lang::Pt, n) => (
+            format!("restam cerca de {n} janelas inteiras de 5 horas"),
+            format!("restam ~{n} janelas de 5 h"),
+        ),
+        (Lang::En, 0) => (
+            "less than 1 full 5-hour window left this week".into(),
+            "under 1 full 5-hour window".into(),
+        ),
+        (Lang::En, 1) => (
+            "about 1 full 5-hour window left this week".into(),
+            "~1 full 5-hour window left".into(),
+        ),
+        (Lang::En, n) => (
+            format!("about {n} full 5-hour windows left this week"),
+            format!("~{n} full 5-hour windows left"),
+        ),
+    }
+}
+
 /// Height of a card whose content ends exactly `pad` above its bottom edge, like the top.
-fn card_height(a: &Account, m: &Metrics) -> f32 {
+fn card_height(a: &Account, m: &Metrics, now: DateTime<Utc>) -> f32 {
     let body = match &a.reading {
         // The last placeholder bar ends 30 px into its row.
         Reading::Loading => m.row + 30.0,
@@ -1569,11 +1706,17 @@ fn card_height(a: &Account, m: &Metrics) -> f32 {
             let notes = (groups.iter().filter(|g| g.note.is_some()).count()
                 + usize::from(a.note.is_some())) as f32
                 * NOTE_H;
+            let fits: usize = groups
+                .iter()
+                .flat_map(|g| &g.windows)
+                .map(|w| lines_under(w, now))
+                .sum();
             // The last row's bar ends 28 px into it.
             rows.saturating_sub(1) as f32 * m.row
                 + if rows > 0 { 28.0 } else { 0.0 }
                 + heads
                 + notes
+                + fits as f32 * FIT_H
         }
     };
     m.pad * 2.0 + m.head + m.gap * BODY_GAP + body

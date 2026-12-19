@@ -7,6 +7,7 @@ mod cache;
 mod chrome;
 mod config;
 mod demo;
+mod fit;
 mod hidden;
 mod i18n;
 mod icons;

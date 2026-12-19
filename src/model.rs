@@ -41,6 +41,9 @@ pub struct Window {
     /// Switched off by the vendor until a longer window renews (agy's five-hour limit once the
     /// weekly one is spent): nothing can be used, and there is no timer of its own.
     pub off: bool,
+    /// On a weekly bar: the full 5-hour windows it still holds, once this account's own readings
+    /// tell it well enough (`fit`). Never stored or sent to the phone.
+    pub fit: Option<crate::fit::Fit>,
 }
 
 /// Said in place of an off window's level.
@@ -59,6 +62,7 @@ impl Window {
             length: None,
             awaiting: false,
             off: false,
+            fit: None,
         }
     }
 
@@ -66,6 +70,7 @@ impl Window {
         self.remaining = 0.0;
         self.resets_at = None;
         self.off = true;
+        self.fit = None;
         self
     }
 
@@ -76,6 +81,7 @@ impl Window {
             resets_at: None,
             awaiting: true,
             off: false,
+            fit: None,
             ..self.clone()
         }
     }

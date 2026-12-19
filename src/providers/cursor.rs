@@ -156,6 +156,8 @@ fn parse(usage: &Value, info: Result<Value, String>) -> Result<Fetched, String> 
         }],
         account: None,
         title: None,
+        id: None,
+        plan: None,
     })
 }
 

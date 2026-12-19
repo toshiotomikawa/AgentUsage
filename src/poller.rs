@@ -59,12 +59,25 @@ impl Poller {
 fn first_account(s: &Source) -> Account {
     // Every source starts from its last saved good reading until the fresh one lands, and
     // keeps showing it if that read fails.
-    account_from(s, crate::cache::load(&s.key, s.identity.as_deref()))
+    let saved = crate::cache::load(&s.key, s.identity.as_deref());
+    account_from(s, saved, |groups, at, id| {
+        crate::fit::observe(s.provider, id, None, groups, at);
+    })
 }
 
-fn account_from(s: &Source, saved: Option<crate::cache::Saved>) -> Account {
+/// The account `saved` shows; `learn` marks its weekly bars (`fit::observe`).
+fn account_from(
+    s: &Source,
+    saved: Option<crate::cache::Stored>,
+    learn: impl FnOnce(&mut Vec<crate::model::Group>, chrono::DateTime<Utc>, Option<&str>),
+) -> Account {
     let (reading, fetched_at, account) = match saved {
-        Some((groups, at, who)) => (Reading::Ok(groups), Some(at), who),
+        Some((mut groups, at, who, id)) => {
+            // The weekly bars of the stored reading say what they hold from the first frame, if
+            // it tells whose account it was.
+            learn(&mut groups, at, id.as_deref());
+            (Reading::Ok(groups), Some(at), who)
+        }
         None => (Reading::Loading, None, None),
     };
     Account {
@@ -117,13 +130,13 @@ fn run(
         for src in &sources {
             // A reading is a shared fact: take a fresher one another copy of the app saved, or
             // one a sibling folder signed in to the same account made, before asking the vendor.
-            {
-                let mut s = shared.lock().unwrap();
-                if src.remember && !s.fetching.contains_key(&src.key) {
-                    adopt_saved(&mut s, src);
-                }
-                adopt_twin(&mut s, src);
+            if src.remember && !shared.lock().unwrap().fetching.contains_key(&src.key) {
+                let saved = crate::cache::load(&src.key, src.identity.as_deref());
+                adopt_saved(&shared, src, saved, |groups, at, id| {
+                    crate::fit::observe(src.provider, id, None, groups, at);
+                });
             }
+            adopt_twin(&mut shared.lock().unwrap(), src);
             // A twin folder already asking for the same account answers for this one too.
             if twin_fetching(&shared.lock().unwrap(), src) {
                 continue;
@@ -308,21 +321,43 @@ fn just_reset(
 const LEASE_TTL: Duration = Duration::from_secs(120);
 
 /// Take the reading another copy of the app saved for `src`, when it is newer than ours.
-fn adopt_saved(s: &mut Shared, src: &Source) {
-    let Some((groups, at, who)) = crate::cache::load(&src.key, src.identity.as_deref()) else {
+/// `learn` marks its weekly bars (`fit::observe`).
+fn adopt_saved(
+    shared: &Mutex<Shared>,
+    src: &Source,
+    saved: Option<crate::cache::Stored>,
+    learn: impl FnOnce(&mut Vec<crate::model::Group>, chrono::DateTime<Utc>, Option<&str>),
+) {
+    let Some((mut groups, at, who, id)) = saved else {
         return;
     };
+    let newer = |s: &Shared| {
+        s.accounts
+            .iter()
+            .find(|a| a.key == src.key)
+            .is_some_and(|acc| {
+                !matches!(acc.reading, Reading::Ok(_)) || acc.fetched_at.is_none_or(|t| t < at)
+            })
+    };
+    if !newer(&shared.lock().unwrap()) {
+        return;
+    }
+    // Learning reads and writes a file another copy may hold: never with the lock the window's
+    // frame needs.
+    learn(&mut groups, at, id.as_deref());
+    let mut s = shared.lock().unwrap();
+    // A read of our own may have landed meanwhile.
+    if !newer(&s) {
+        return;
+    }
     let Some(acc) = s.accounts.iter_mut().find(|a| a.key == src.key) else {
         return;
     };
-    let ours_ok = matches!(acc.reading, Reading::Ok(_));
-    if !ours_ok || acc.fetched_at.is_none_or(|t| t < at) {
-        acc.reading = Reading::Ok(groups);
-        acc.fetched_at = Some(at);
-        acc.error = None;
-        if who.is_some() {
-            acc.account = who;
-        }
+    acc.reading = Reading::Ok(groups);
+    acc.fetched_at = Some(at);
+    acc.error = None;
+    if who.is_some() {
+        acc.account = who;
     }
 }
 
@@ -417,21 +452,17 @@ fn spawn_fetch(src: Source, shared: Arc<Mutex<Shared>>, ctx: eframe::egui::Conte
             let shared = shared.clone();
             let src = src.clone();
             move || {
-                let result =
+                let mut result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (src.fetch)()))
                         .unwrap_or_else(|_| Err("resposta inesperada".into()));
-                if let Ok(f) = &result {
+                if let Ok(f) = &mut result {
                     let account = f.account.as_deref().or(src.account.as_deref());
                     crate::usagelog::record(src.provider, account, f);
+                    learn_fresh(&src, f, Utc::now(), crate::fit::observe);
                 }
                 // Every good reading is kept, for the next launch and for a read that fails.
                 if let Ok(f) = &result {
-                    crate::cache::save(
-                        &src.key,
-                        &f.groups,
-                        f.account.as_deref(),
-                        src.identity.as_deref(),
-                    );
+                    crate::cache::save(&src.key, &f.groups, f.account.as_deref(), f.id.as_deref());
                 }
                 drop(lease);
                 let mut s = shared.lock().unwrap();
@@ -449,6 +480,29 @@ fn spawn_fetch(src: Source, shared: Arc<Mutex<Shared>>, ctx: eframe::egui::Conte
         return false;
     }
     true
+}
+
+/// Mark a fresh reading's weekly bars with `learn` (`fit::observe`): under the account the
+/// reading itself names, never under a label, and with the plan it names.
+fn learn_fresh(
+    src: &Source,
+    f: &mut crate::providers::Fetched,
+    at: chrono::DateTime<Utc>,
+    learn: impl FnOnce(
+        Provider,
+        Option<&str>,
+        Option<&str>,
+        &mut [crate::model::Group],
+        chrono::DateTime<Utc>,
+    ),
+) {
+    learn(
+        src.provider,
+        f.id.as_deref(),
+        f.plan.as_deref(),
+        &mut f.groups,
+        at,
+    );
 }
 
 fn apply(s: &mut Shared, src: &Source, result: Result<crate::providers::Fetched, String>) {
@@ -486,7 +540,9 @@ fn apply(s: &mut Shared, src: &Source, result: Result<crate::providers::Fetched,
                 Some(i) => i,
                 // Listed even if it was gone, so the menu can offer to show it.
                 None if inactive => {
-                    s.accounts.push(first_account(src));
+                    // Under the shared lock: nothing learnt here, it only lists the account.
+                    let saved = crate::cache::load(&src.key, src.identity.as_deref());
+                    s.accounts.push(account_from(src, saved, |_, _, _| {}));
                     s.accounts.len() - 1
                 }
                 None => return,
@@ -568,6 +624,8 @@ mod tests {
             }],
             account: None,
             title: None,
+            id: None,
+            plan: None,
         })
     }
 
@@ -584,6 +642,75 @@ mod tests {
             note: None,
         });
         s
+    }
+
+    #[test]
+    fn readings_are_learnt_from_under_their_own_account_id_and_plan_only() {
+        // A fresh reading: its id and plan, never the folder's label or the account's name.
+        let src = source(false);
+        let mut f = ok().unwrap();
+        f.account = Some("name".into());
+        f.id = Some("0123abcd".into());
+        f.plan = Some("plus".into());
+        let mut seen = None;
+        learn_fresh(&src, &mut f, Utc::now(), |p, id, plan, _, _| {
+            seen = Some((p, id.map(str::to_string), plan.map(str::to_string)));
+        });
+        let want = (src.provider, Some("0123abcd".into()), Some("plus".into()));
+        assert_eq!(seen, Some(want));
+        f.id = None;
+        learn_fresh(&src, &mut f, Utc::now(), |_, id, _, _, _| {
+            assert_eq!(id, None);
+        });
+        // A stored reading at launch: the id it was saved with.
+        let at = Utc::now();
+        let saved = (
+            ok().unwrap().groups,
+            at,
+            Some("name".into()),
+            Some("4567ef".into()),
+        );
+        let mut seen = None;
+        let acc = account_from(&src, Some(saved), |_, when, id| {
+            seen = Some((when, id.map(str::to_string)));
+        });
+        assert_eq!(seen, Some((at, Some("4567ef".into()))));
+        assert_eq!(acc.account.as_deref(), Some("name"));
+        let saved = (ok().unwrap().groups, at, Some("name".into()), None);
+        account_from(&src, Some(saved), |_, _, id| assert_eq!(id, None));
+    }
+
+    #[test]
+    fn a_reading_from_another_copy_is_learnt_from_without_holding_the_shared_lock() {
+        // The window's frame takes the shared lock; learning may wait on the other copy's file
+        // lock, so it must happen with the shared lock free.
+        let src = source(false);
+        let shared = Mutex::new(shared_with(&src));
+        let groups = ok().unwrap().groups;
+        let at = Utc::now();
+        let mut seen = None;
+        adopt_saved(
+            &shared,
+            &src,
+            Some((groups, at, None, Some("0123abcd".into()))),
+            |_, when, id| seen = Some((shared.try_lock().is_ok(), when, id.map(str::to_string))),
+        );
+        assert_eq!(seen, Some((true, at, Some("0123abcd".into()))));
+        let s = shared.lock().unwrap();
+        assert!(matches!(s.accounts[0].reading, Reading::Ok(_)));
+        assert_eq!(s.accounts[0].fetched_at, Some(at));
+        drop(s);
+        // An older reading than ours is left alone, and not learnt from.
+        let mut called = false;
+        let older = (
+            ok().unwrap().groups,
+            at - chrono::Duration::minutes(5),
+            None,
+            None,
+        );
+        adopt_saved(&shared, &src, Some(older), |_, _, _| called = true);
+        assert!(!called);
+        assert_eq!(shared.lock().unwrap().accounts[0].fetched_at, Some(at));
     }
 
     #[test]
@@ -651,20 +778,21 @@ mod tests {
         let mut s = Shared::default();
         s.accounts.push(account_from(
             &src,
-            Some((stored, read_at, Some("ana".into()))),
+            Some((stored, read_at, Some("acct-a".into()), None)),
+            |_, _, _| {},
         ));
         // At once, with no failure to report yet.
         let acc = &s.accounts[0];
         assert_eq!(acc.windows().count(), 1);
         assert!(acc.error.is_none() && acc.fetched_at == Some(read_at));
-        assert_eq!(acc.account.as_deref(), Some("ana"));
+        assert_eq!(acc.account.as_deref(), Some("acct-a"));
         apply(&mut s, &src, Err("agy não respondeu".into()));
         let acc = &s.accounts[0];
         assert_eq!(acc.windows().count(), 1);
         assert_eq!(acc.error.as_deref(), Some("agy não respondeu"));
         assert_eq!(acc.fetched_at, Some(read_at));
         // Nothing stored and nothing read: loading, as before.
-        let fresh = account_from(&src, None);
+        let fresh = account_from(&src, None, |_, _, _| {});
         assert!(matches!(fresh.reading, Reading::Loading));
     }
 
@@ -1172,7 +1300,10 @@ pub(crate) mod replay {
         mut log: impl FnMut(&Source, &Fetched, DateTime<Utc>) -> Vec<Value>,
     ) -> Vec<Frame> {
         let mut s = Shared::default();
-        s.accounts = sources.iter().map(|src| account_from(src, None)).collect();
+        s.accounts = sources
+            .iter()
+            .map(|src| account_from(src, None, |_, _, _| {}))
+            .collect();
         let mut prefs = Prefs::default();
         let mut tried: HashMap<String, DateTime<Utc>> = HashMap::new();
         let find = |key: &str| {
@@ -1194,6 +1325,8 @@ pub(crate) mod replay {
                         groups,
                         account: None,
                         title: None,
+                        id: None,
+                        plan: None,
                     };
                     written = log(src, &f, now);
                     apply(&mut s, src, Ok(f));
@@ -1465,7 +1598,7 @@ mod pin_tests {
         let mut src = source("x", Provider::Claude, None);
         src.optional = true;
         let mut s = Shared::default();
-        s.accounts.push(account_from(&src, None));
+        s.accounts.push(account_from(&src, None, |_, _, _| {}));
         apply(
             &mut s,
             &src,
@@ -1478,6 +1611,8 @@ mod pin_tests {
                 }],
                 account: None,
                 title: None,
+                id: None,
+                plan: None,
             }),
         );
         apply(&mut s, &src, Err(crate::providers::status_error(429)));

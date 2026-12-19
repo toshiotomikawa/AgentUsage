@@ -1,5 +1,6 @@
 //! Fictional readings for `--demo`: lets anyone try the UI without signing in to anything.
 
+use crate::fit::{Fit, Shift};
 use crate::model::{Account, Group, Provider, Reading, Window};
 use chrono::{Duration, Utc};
 
@@ -7,6 +8,16 @@ fn w(label: &str, remaining: f32, resets_in_mins: i64, len_mins: u64) -> Window 
     Window::new(label, remaining)
         .resets(Some(Utc::now() + Duration::minutes(resets_in_mins)))
         .length_mins(len_mins)
+}
+
+/// A weekly bar that has learnt what one full 5-hour window costs it.
+fn fit(mut week: Window, share: f32, shift: Option<(Shift, f32)>) -> Window {
+    week.fit = Some(Fit {
+        left: Some(week.remaining / share),
+        share,
+        shift,
+    });
+    week
 }
 
 fn one(windows: Vec<Window>) -> Reading {
@@ -39,7 +50,7 @@ pub fn accounts() -> Vec<Account> {
             one(vec![
                 // Low but on pace (green); the work account's 5 h bar is behind pace (amber).
                 w("5 horas", 0.30, 90, 300),
-                w("Semanal", 0.81, 6 * 1440 + 360, 10_080),
+                fit(w("Semanal", 0.81, 6 * 1440 + 360, 10_080), 0.17, None),
             ]),
         ),
         acc(
@@ -49,7 +60,12 @@ pub fn accounts() -> Vec<Account> {
             Some("work"),
             one(vec![
                 w("5 horas", 0.42, 240, 300),
-                w("Semanal", 0.18, 2 * 1440, 10_080),
+                // Each window costs this account more of the week than it used to.
+                fit(
+                    w("Semanal", 0.18, 2 * 1440, 10_080),
+                    0.09,
+                    Some((Shift::Faster, 0.06)),
+                ),
             ]),
         ),
         acc(

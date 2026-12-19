@@ -26,7 +26,7 @@ pub fn source() -> Source {
         identity: read_json(&home().join("auth.json")).ok().and_then(|a| {
             a.pointer("/tokens/account_id")
                 .and_then(Value::as_str)
-                .map(crate::cache::fingerprint)
+                .map(crate::fit::opaque)
         }),
     }
 }
@@ -57,9 +57,16 @@ fn fetch() -> Result<Fetched, String> {
         .body_mut()
         .read_json()
         .map_err(|_| "resposta inesperada".to_string())?;
+    parse(
+        &body,
+        auth.pointer("/tokens/account_id").and_then(Value::as_str),
+    )
+}
 
+/// The limits in a usage reply, for the ChatGPT account `account_id`.
+fn parse(body: &Value, account_id: Option<&str>) -> Result<Fetched, String> {
     // A lapsed subscription falls back to the free plan: the card hides until it is paid again.
-    if is_inactive(&body) {
+    if is_inactive(body) {
         return Err(INACTIVE.into());
     }
     let limits = body.get("rate_limit").ok_or("sem limites informados")?;
@@ -99,6 +106,13 @@ fn fetch() -> Result<Fetched, String> {
         }],
         account: None,
         title: None,
+        // The ChatGPT account id, made opaque: the same sign-in folder may hold another
+        // account later.
+        id: account_id.map(crate::fit::opaque),
+        plan: body
+            .get("plan_type")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     })
 }
 
@@ -113,6 +127,27 @@ fn is_inactive(body: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reading_names_its_account_and_plan_without_keeping_either_id() {
+        let body = serde_json::json!({
+            "plan_type": "plus",
+            "rate_limit": {"primary_window": {"used_percent": 20, "limit_window_seconds": 18000}},
+        });
+        let f = parse(&body, Some("acct-123")).unwrap();
+        assert_eq!(f.plan.as_deref(), Some("plus"));
+        let id = f.id.expect("an id");
+        assert!(!id.contains("acct-123"));
+        assert_eq!(
+            parse(&body, Some("acct-123")).unwrap().id.as_deref(),
+            Some(id.as_str())
+        );
+        assert_ne!(
+            parse(&body, Some("acct-456")).unwrap().id.as_deref(),
+            Some(id.as_str())
+        );
+        assert_eq!(parse(&body, None).unwrap().id, None);
+    }
 
     #[test]
     fn free_plan_is_inactive() {

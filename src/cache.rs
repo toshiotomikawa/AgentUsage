@@ -4,7 +4,8 @@
 //! the others instead of asking the vendor again (slow sources, `Source::remember`). A lease
 //! file lets only one copy read a slow source at a time. Only percentages, reset times, labels
 //! and the account name are stored, with a short fingerprint of the sign-in when the source can
-//! tell it before reading (Codex): a reading made under another sign-in is not shown.
+//! tell it before reading (Codex): a reading made under another sign-in is not shown. A reading
+//! that named its account also keeps that account's opaque id (`fit::opaque`), never the id itself.
 
 use crate::model::{Group, Window};
 use crate::providers::{parse_time, read_small};
@@ -28,33 +29,30 @@ fn path(key: &str) -> Option<PathBuf> {
 /// Saved reading of `key`, without the windows that have reset since it was read (their old
 /// numbers would pass for the new quota). `None` when nothing is left, or when it was read under
 /// another sign-in than `identity`. Tests never touch the user's own folder.
-pub fn load(key: &str, identity: Option<&str>) -> Option<Saved> {
+pub fn load(key: &str, identity: Option<&str>) -> Option<Stored> {
     if cfg!(test) {
         return None;
     }
     let text = read_small(&path(key)?)?;
-    decode(&serde_json::from_str(&text).ok()?, Utc::now(), identity)
-}
-
-/// Short fingerprint of a sign-in's id (FNV-1a, stable across versions), for `load` to compare.
-/// The id itself is never stored.
-pub fn fingerprint(id: &str) -> String {
-    let h = id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    });
-    format!("{:08x}", h >> 32)
+    let v = serde_json::from_str(&text).ok()?;
+    let (groups, at, account) = decode(&v, Utc::now(), identity)?;
+    Some((groups, at, account, id_of(&v)))
 }
 
 /// A saved reading: groups, when it was read, and the account it belongs to.
 pub type Saved = (Vec<Group>, DateTime<Utc>, Option<String>);
 
+/// A saved reading as `load` gives it: `Saved`, and the opaque id of the account it was read
+/// from (`Fetched::id`), if it named one.
+pub type Stored = (Vec<Group>, DateTime<Utc>, Option<String>, Option<String>);
+
 /// Save `groups` for `key`. Written even when unchanged: the time it was read is what tells the
 /// other copies the reading is fresh.
-pub fn save(key: &str, groups: &[Group], account: Option<&str>, identity: Option<&str>) {
+pub fn save(key: &str, groups: &[Group], account: Option<&str>, id: Option<&str>) {
     if cfg!(test) {
         return;
     }
-    let body = encode(groups, account, identity, Utc::now());
+    let body = record(groups, account, id, Utc::now());
     let Some(path) = path(key) else { return };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -64,6 +62,12 @@ pub fn save(key: &str, groups: &[Group], account: Option<&str>, identity: Option
     if std::fs::write(&tmp, body.to_string()).is_ok() && std::fs::rename(&tmp, &path).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+}
+
+/// What is kept of a reading made under the account `id`. That id is also the sign-in `load`
+/// compares: the one read, never the one found at launch, which may have changed since.
+fn record(groups: &[Group], account: Option<&str>, id: Option<&str>, now: DateTime<Utc>) -> Value {
+    with_id(encode(groups, account, id, now), id)
 }
 
 /// The right to read a source; the lease file goes away when this is dropped.
@@ -127,6 +131,19 @@ fn encode(
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
     })
+}
+
+/// `v` with the opaque id of the account it was read from.
+fn with_id(mut v: Value, id: Option<&str>) -> Value {
+    if let (Some(o), Some(id)) = (v.as_object_mut(), id) {
+        o.insert("id".into(), json!(id));
+    }
+    v
+}
+
+/// The opaque account id kept with a saved reading; none in files written before it was kept.
+fn id_of(v: &Value) -> Option<String> {
+    v.get("id").and_then(Value::as_str).map(str::to_string)
 }
 
 fn decode(v: &Value, now: DateTime<Utc>, identity: Option<&str>) -> Option<Saved> {
@@ -196,6 +213,16 @@ mod tests {
     }
 
     #[test]
+    fn the_reading_keeps_the_id_of_its_account() {
+        let now = Utc::now();
+        let v = with_id(encode(&groups(now), None, None, now), Some("0123abcd"));
+        assert!(decode(&v, now, None).is_some());
+        assert_eq!(id_of(&v).as_deref(), Some("0123abcd"));
+        // A file written before ids were kept has none: nothing is learnt from it.
+        assert_eq!(id_of(&encode(&groups(now), None, None, now)), None);
+    }
+
+    #[test]
     fn round_trip() {
         let now = Utc::now();
         let (g, saved, account) =
@@ -256,10 +283,10 @@ mod tests {
     #[test]
     fn a_reading_made_under_another_sign_in_is_not_shown() {
         let now = Utc::now();
-        let mine = fingerprint("acct-a");
+        let mine = crate::fit::opaque("acct-a");
         let v = encode(&groups(now), None, Some(&mine), now);
         assert!(decode(&v, now, Some(&mine)).is_some());
-        assert!(decode(&v, now, Some(&fingerprint("acct-b"))).is_none());
+        assert!(decode(&v, now, Some(&crate::fit::opaque("acct-b"))).is_none());
         // A source that cannot tell its sign-in before reading accepts any reading.
         assert!(decode(&v, now, None).is_some());
         // An older file with no fingerprint is not trusted once the sign-in is known.
@@ -267,6 +294,17 @@ mod tests {
         assert!(decode(&old, now, Some(&mine)).is_none());
         // The id itself is not in the file.
         assert!(!v.to_string().contains("acct-a"));
+    }
+
+    #[test]
+    fn a_reading_made_after_a_switch_is_not_shown_to_the_account_found_at_launch() {
+        let now = Utc::now();
+        let (a, b) = (crate::fit::opaque("acct-a"), crate::fit::opaque("acct-b"));
+        // Launched as A, then read as B: back to A, the record is B's alone.
+        let v = record(&groups(now), None, Some(&b), now);
+        assert!(decode(&v, now, Some(&a)).is_none());
+        assert!(decode(&v, now, Some(&b)).is_some());
+        assert_eq!(id_of(&v), Some(b));
     }
 
     #[test]

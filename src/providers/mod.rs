@@ -21,6 +21,11 @@ pub struct Fetched {
     /// Account identifier (email local part), when known.
     pub account: Option<String>,
     pub title: Option<String>,
+    /// Opaque, stable id of the account this reading came from (`fit::opaque`), when the vendor
+    /// tells one; never shown. Readings without one are not learnt from (`fit`).
+    pub id: Option<String>,
+    /// The plan behind this reading as the vendor names it, when it does; never shown.
+    pub plan: Option<String>,
 }
 
 pub type FetchFn = Arc<dyn Fn() -> Result<Fetched, String> + Send + Sync>;

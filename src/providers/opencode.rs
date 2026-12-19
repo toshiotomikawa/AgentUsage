@@ -160,6 +160,9 @@ fn fetch() -> Result<Fetched, String> {
             }],
             account: None,
             title: None,
+            // Opaque: one way, from the key that answered.
+            id: Some(crate::fit::opaque(&key)),
+            plan: None,
         });
     }
     Err(last)

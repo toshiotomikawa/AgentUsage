@@ -113,10 +113,10 @@ fn write(
 }
 
 /// A lock file held while writing; one left by a copy that died is taken over after a while.
-struct FileLock(PathBuf);
+pub(crate) struct FileLock(PathBuf);
 
 impl FileLock {
-    fn take(p: &Path) -> std::io::Result<Self> {
+    pub(crate) fn take(p: &Path) -> std::io::Result<Self> {
         for _ in 0..40 {
             match std::fs::OpenOptions::new()
                 .write(true)
@@ -183,6 +183,8 @@ mod tests {
             }],
             account: Some("ana".into()),
             title: Some("Max".into()),
+            id: None,
+            plan: None,
         }
     }
 
