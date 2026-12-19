@@ -15,6 +15,7 @@ mod poller;
 mod prefs;
 mod providers;
 mod share;
+mod streamer;
 mod theme;
 #[cfg(windows)]
 mod tray;
@@ -91,6 +92,8 @@ struct App {
     demo_since: f64,
     first_frame: Option<f64>,
     updates: update::Checker,
+    /// Streamer mode's numbering of the accounts, kept while the app runs.
+    streamer: streamer::Streamer,
     /// The tray menu; None without a tray icon.
     #[cfg(windows)]
     tray: Option<tray::TrayMenu>,
@@ -163,6 +166,7 @@ impl App {
             demo_since: 0.0,
             first_frame: None,
             updates,
+            streamer: streamer::Streamer::default(),
             #[cfg(windows)]
             autostart: Some(!shooting && autostart::enabled()),
             #[cfg(windows)]
@@ -245,13 +249,16 @@ impl eframe::App for App {
         let body = Rect::from_min_max(pos2(full.left(), bar.bottom()), full.max);
         let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body));
 
-        let (accounts, busy) = match &self.data {
+        let (mut accounts, busy) = match &self.data {
             Data::Demo(a) => (a.clone(), time - self.demo_since < 0.9),
             Data::Live(p) => {
                 let s = p.shared.lock().unwrap();
                 (s.accounts.clone(), s.in_flight > 0)
             }
         };
+        // Everything below draws these: in streamer mode, with no account named.
+        self.streamer
+            .mask(&mut accounts, self.prefs.streamer, self.prefs.lang);
         let f = ui::Frame {
             accounts: &accounts,
             busy,
@@ -298,6 +305,12 @@ impl eframe::App for App {
             self.prefs.cycle_refresh();
             self.prefs.save();
             ctx.request_repaint();
+        }
+        // The pass that saw the click is not shown: the next one draws in the new mode.
+        if act.toggle_streamer {
+            self.prefs.streamer = !self.prefs.streamer;
+            self.prefs.save();
+            ctx.request_discard("streamer mode");
         }
         if act.toggle_log {
             self.prefs.log_usage = !self.prefs.log_usage;

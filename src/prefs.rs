@@ -43,6 +43,8 @@ pub struct Prefs {
     pub log_usage: bool,
     /// Minutes between reads of the slow source (see `poller::interval`); `None` is its own pace.
     pub refresh_mins: Option<u32>,
+    /// Streamer mode: accounts are drawn as "Conta 1", "Conta 2" (see `streamer`).
+    pub streamer: bool,
 }
 
 /// The refresh intervals Settings offers, in minutes, after the automatic one.

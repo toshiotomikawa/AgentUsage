@@ -10,8 +10,9 @@ pub enum Lang {
     En,
 }
 
-/// Portuguese → English for provider-produced text.
-const DATA: &[(&str, &str)] = &[
+/// Portuguese → English for provider-produced text: every caption, reason and note the app
+/// writes itself.
+pub(crate) const DATA: &[(&str, &str)] = &[
     ("5 horas", "5 hours"),
     ("semanal", "weekly"),
     ("mensal", "monthly"),

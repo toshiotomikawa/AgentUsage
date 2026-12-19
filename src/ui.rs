@@ -47,6 +47,8 @@ pub struct Actions {
     pub toggle_log: bool,
     /// Move to the next refresh interval.
     pub cycle_refresh: bool,
+    /// Turn streamer mode on or off.
+    pub toggle_streamer: bool,
 }
 
 pub struct Dashboard {
@@ -74,6 +76,8 @@ pub struct Dashboard {
     leaving: Vec<(Account, Rect, bool, f64)>,
     /// Where the refresh and menu buttons end: the grid's top-right corner, from last frame.
     buttons_at: Option<Pos2>,
+    /// Whether the cards kept above were drawn in streamer mode.
+    streamer: bool,
 }
 
 /// Layout metrics, scaled by density so everything fits without scrolling.
@@ -156,6 +160,7 @@ impl Dashboard {
             last: HashMap::new(),
             leaving: Vec::new(),
             buttons_at: None,
+            streamer: false,
         }
     }
 
@@ -405,7 +410,10 @@ impl Dashboard {
                     let (resp, ic, ink) = menu_row(ui, &p, pal, "settings", row(y), name, shown);
                     settings_icon(&p, ic, ink, pal.card);
                     if resp.clicked() {
-                        self.close_menu(now);
+                        // Gone at once rather than fading: Settings can switch streamer mode
+                        // before a fade would end, and the list above names the accounts.
+                        self.menu_open = false;
+                        self.menu_at = f64::NEG_INFINITY;
                         self.settings_open = true;
                         self.settings_at = now;
                         ui.ctx().request_repaint();
@@ -519,7 +527,8 @@ impl Dashboard {
     }
 
     /// Settings, a card centred over the dimmed window: GitHub, Language, Refresh interval,
-    /// Start with Windows, Theme, Update, Usage log, with a bare close mark beside the first.
+    /// Start with Windows, Streamer mode, Theme, Update, Usage log, with a bare close mark beside
+    /// the first.
     fn settings(
         &mut self,
         ui: &mut Ui,
@@ -545,7 +554,7 @@ impl Dashboard {
         let items: Vec<Item> = [Item::GitHub, Item::Lang, Item::Refresh]
             .into_iter()
             .chain(f.autostart.map(|_| Item::Startup))
-            .chain([Item::Theme, Item::Update, Item::Log])
+            .chain([Item::Streamer, Item::Theme, Item::Update, Item::Log])
             .collect();
         let full = ui.max_rect();
         let size = vec2(
@@ -618,6 +627,11 @@ impl Dashboard {
                             lang.t("INICIAR COM O WINDOWS", "START WITH WINDOWS"),
                             f.autostart,
                         ),
+                        Item::Streamer => (
+                            "streamer",
+                            lang.t("MODO STREAMER", "STREAMER MODE"),
+                            Some(f.prefs.streamer),
+                        ),
                         Item::Theme => ("theme", lang.t("TEMA", "THEME"), None),
                         Item::Update => ("update", lang.t("ATUALIZAR", "UPDATE"), None),
                         Item::Log => (
@@ -671,6 +685,7 @@ impl Dashboard {
                             );
                         }
                         Item::Startup => power_icon(&p, ic, ink),
+                        Item::Streamer => streamer_icon(&p, ic, ink),
                         Item::Log => log_icon(&p, ic, ink),
                     }
                     if let Some(on) = on {
@@ -693,6 +708,7 @@ impl Dashboard {
                             Item::Lang => act.toggle_lang = true,
                             Item::Refresh => act.cycle_refresh = true,
                             Item::Startup => act.toggle_autostart = true,
+                            Item::Streamer => act.toggle_streamer = true,
                             Item::Theme => act.cycle_theme = true,
                             Item::Update => close |= update_click(&f.update, act),
                             Item::Log => act.toggle_log = true,
@@ -720,6 +736,12 @@ impl Dashboard {
         let since = (now - start) as f32;
         self.tweens.active = false;
 
+        // Cards kept from before streamer mode changed would fade out under their old names.
+        if self.streamer != f.prefs.streamer {
+            self.streamer = f.prefs.streamer;
+            self.last.clear();
+            self.leaving.clear();
+        }
         let full = ui.max_rect();
         let showing = crate::model::visible(f.accounts, &f.prefs.shown);
         let merged = crate::model::merge_claude(&showing, f.now);
@@ -1309,6 +1331,7 @@ enum Item {
     Lang,
     Refresh,
     Startup,
+    Streamer,
     Theme,
     Update,
     Log,
@@ -1820,6 +1843,24 @@ fn log_icon(p: &Painter, c: Pos2, color: Color32) {
     icons::paint_line(p, svg, c, color, 0.0);
 }
 
+/// An eye with a line through it: streamer mode.
+fn streamer_icon(p: &Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(1.5, color);
+    let lid = |sign: f32| -> Vec<Pos2> {
+        (0..=16)
+            .map(|i| {
+                let t = i as f32 / 16.0;
+                let x = -7.0 + 14.0 * t;
+                c + vec2(x, sign * 4.5 * (1.0 - (2.0 * t - 1.0).powi(2)))
+            })
+            .collect()
+    };
+    p.add(Shape::line(lid(-1.0), PathStroke::new(s.width, s.color)));
+    p.add(Shape::line(lid(1.0), PathStroke::new(s.width, s.color)));
+    p.circle_stroke(c, 2.0, s);
+    p.line_segment([c + vec2(-6.0, 6.0), c + vec2(6.0, -6.0)], s);
+}
+
 /// A power symbol: start with Windows.
 fn power_icon(p: &Painter, c: Pos2, color: Color32) {
     let s = Stroke::new(1.5, color);
@@ -1895,12 +1936,12 @@ mod tests {
     const SECOND_ROW: Pos2 = pos2(480.0, 96.0);
     const THEME_ICON: Pos2 = pos2(527.0, 145.0);
     const UPDATE_ICON: Pos2 = pos2(567.0, 145.0);
-    // Settings is 300 x 262 in the middle: from (250, 169), rows 34 apart.
-    const CLOSE_MARK: Pos2 = pos2(522.5, 198.0);
+    // Settings is 300 x 296 in the middle: from (250, 152), rows 34 apart.
+    const CLOSE_MARK: Pos2 = pos2(522.5, 181.0);
 
     /// The middle of Settings' row `i`.
     fn setting(i: u8) -> Pos2 {
-        pos2(300.0, 198.0 + 34.0 * f32::from(i))
+        pos2(300.0, 181.0 + 34.0 * f32::from(i))
     }
 
     struct Window {
@@ -1960,6 +2001,7 @@ mod tests {
                 all.toggle_autostart |= act.toggle_autostart;
                 all.toggle_log |= act.toggle_log;
                 all.cycle_refresh |= act.cycle_refresh;
+                all.toggle_streamer |= act.toggle_streamer;
                 all.toggle_card = all.toggle_card.take().or(act.toggle_card);
             });
             // Nothing is painted here.
@@ -2007,9 +2049,10 @@ mod tests {
         assert!(w.click(setting(1)).toggle_lang);
         assert!(w.click(setting(2)).cycle_refresh);
         assert!(w.click(setting(3)).toggle_autostart);
-        assert!(w.click(setting(4)).cycle_theme);
-        assert!(w.click(setting(5)).check_update);
-        assert!(w.click(setting(6)).toggle_log);
+        assert!(w.click(setting(4)).toggle_streamer);
+        assert!(w.click(setting(5)).cycle_theme);
+        assert!(w.click(setting(6)).check_update);
+        assert!(w.click(setting(7)).toggle_log);
         assert!(w.dash.settings_open);
         w.click(pos2(100.0, 500.0));
         assert!(!w.dash.settings_open, "a click outside closes Settings");
@@ -2058,5 +2101,632 @@ mod tests {
             update_tip(&UpdateState::Failed, Lang::Pt),
             "Atualizar · sem conexão"
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod streamer_tests {
+    use super::*;
+    use crate::model::Group;
+    use crate::streamer::Streamer;
+    use serde_json::json;
+
+    const SCREEN: Vec2 = vec2(1180.0, 780.0);
+    /// Settings holds eight rows here (300 x 296 in the middle): the middle of row `i`.
+    fn setting(i: u8) -> Pos2 {
+        pos2(490.0, 271.0 + 34.0 * f32::from(i))
+    }
+
+    /// Parts of the invented identifiers below; none may be drawn or announced in streamer mode.
+    pub(crate) const PARTS: [&str; 8] = [
+        "4815", "unit", "example", "invalid", "192.0.2", "spaced", "files", "users",
+    ];
+
+    /// The invented identifier `unit-a` in the shapes it could take in text from outside.
+    pub(crate) const SHAPES: [&str; 17] = [
+        "unit-a",
+        "Unit-A",
+        "unit-a@example.invalid",
+        "\"unit-a\"@example.invalid",
+        "<unit-a@example.invalid>",
+        "(unit-a@example.invalid)",
+        "unit-a@[192.0.2.7]",
+        r"C:\Users\unit-a\.claude",
+        r"\\files\unit-a\home",
+        "~/.claude-unit-a",
+        "/home/unit-a/.claude",
+        r"C:\Users\Unit A Spaced\.claude",
+        "token for unit-a@example.invalid expired",
+        // A number standing for someone, shaped like the app's own notes.
+        "4815162342",
+        "há 4815 1623 42",
+        "serviço respondeu 4815162342",
+        "sem login · há dhmin4815",
+    ];
+
+    /// Drawn texts that hold part of an invented identifier, or of `more`.
+    pub(crate) fn found(texts: &[String], more: &[&str]) -> Vec<String> {
+        let set: std::collections::BTreeSet<&String> = texts
+            .iter()
+            .filter(|t| {
+                let t = t.to_lowercase();
+                t.contains('@') || PARTS.iter().chain(more).any(|p| t.contains(p))
+            })
+            .collect();
+        set.into_iter().cloned().collect()
+    }
+
+    fn leaks(texts: &[String]) -> Vec<String> {
+        found(texts, &[])
+    }
+
+    fn windows(now: DateTime<Utc>) -> Vec<Window> {
+        vec![
+            Window::new("5 horas", 0.4)
+                .resets(Some(now + chrono::Duration::minutes(120)))
+                .length_mins(300),
+            Window::new("Semanal", 0.7)
+                .resets(Some(now + chrono::Duration::days(3)))
+                .length_mins(10_080),
+        ]
+    }
+
+    fn ok(key: &str, provider: Provider, name: Option<&str>) -> Account {
+        Account {
+            key: key.into(),
+            provider,
+            title: None,
+            account: name.map(Into::into),
+            reading: Reading::Ok(vec![Group {
+                name: String::new(),
+                windows: windows(Utc::now()),
+                note: None,
+                tip: None,
+            }]),
+            fetched_at: Some(Utc::now()),
+            error: None,
+            note: None,
+        }
+    }
+
+    /// Accounts of every provider whose names, addresses and folders must never be drawn.
+    fn accounts() -> Vec<Account> {
+        let down = |key: &str, provider, name: Option<&str>, why: &str| Account {
+            reading: Reading::Unavailable(why.into()),
+            ..ok(key, provider, name)
+        };
+        let failed = |key: &str, provider, name: Option<&str>, why: &str| Account {
+            error: Some(why.into()),
+            fetched_at: Some(Utc::now() - chrono::Duration::minutes(200)),
+            ..ok(key, provider, name)
+        };
+        vec![
+            failed(
+                "c1",
+                Provider::Claude,
+                Some("unit-a"),
+                "token for unit-a@example.invalid expired",
+            ),
+            ok("c2", Provider::Claude, Some("unit-b")),
+            down(
+                "c3",
+                Provider::Claude,
+                Some("~/.claude-unit-c"),
+                r"no login in C:\Users\unit-c\.claude-unit-c",
+            ),
+            down(
+                "c4",
+                Provider::Claude,
+                Some("unit-d"),
+                crate::providers::INACTIVE,
+            ),
+            Account {
+                title: Some("Plus · unit-e@example.invalid".into()),
+                ..ok("codex", Provider::Codex, Some("unit-e"))
+            },
+            ok("codex-2", Provider::Codex, Some("unit-f")),
+            down(
+                "agy",
+                Provider::Antigravity,
+                Some("unit-g"),
+                "failed for unit-g@example.invalid",
+            ),
+            failed(
+                "opencode",
+                Provider::OpenCode,
+                None,
+                "key of unit-h@example.invalid refused",
+            ),
+        ]
+    }
+
+    /// The window as `main` runs it: the accounts go through streamer mode, and the pass that
+    /// saw a click on its switch is not shown.
+    struct Screen {
+        ctx: egui::Context,
+        dash: Dashboard,
+        raw: Vec<Account>,
+        prefs: Prefs,
+        streamer: Streamer,
+        lang: Lang,
+        dark: bool,
+        time: f64,
+        /// Seconds between frames.
+        step: f64,
+        /// How far apart the pointer stops when it looks for tooltips.
+        sweep: f32,
+    }
+
+    impl Screen {
+        fn new(lang: Lang, streamer: bool) -> Self {
+            Self::with(accounts(), lang, streamer)
+        }
+
+        fn with(raw: Vec<Account>, lang: Lang, streamer: bool) -> Self {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            ctx.enable_accesskit();
+            ctx.all_styles_mut(|s| {
+                s.interaction.tooltip_delay = 0.0;
+                s.interaction.show_tooltips_only_when_still = false;
+            });
+            Self {
+                ctx,
+                dash: Dashboard::new(),
+                raw,
+                prefs: Prefs {
+                    // The account without a subscription is turned back on, so it shows too.
+                    shown: vec!["c4".into()],
+                    streamer,
+                    ..Prefs::default()
+                },
+                streamer: Streamer::default(),
+                lang,
+                dark: false,
+                time: 0.0,
+                step: 0.5,
+                sweep: 6.0,
+            }
+        }
+
+        /// One frame later: what the user asked for, and every text it drew or announced.
+        fn frame(&mut self, events: Vec<egui::Event>) -> (Actions, Vec<String>) {
+            self.time += self.step;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let pal = if self.dark {
+                Palette::dark()
+            } else {
+                Palette::light()
+            };
+            let mut asked = Actions::default();
+            let mut out = self.ctx.run_ui(input, |ui| {
+                let full = ui.max_rect();
+                let bar = Rect::from_min_size(full.min, vec2(full.width(), 38.0));
+                let mut shown = self.raw.clone();
+                self.streamer
+                    .mask(&mut shown, self.prefs.streamer, self.lang);
+                let f = Frame {
+                    accounts: &shown,
+                    busy: false,
+                    now: Utc::now(),
+                    lang: self.lang,
+                    theme: ThemeMode::Light,
+                    update: UpdateState::Idle,
+                    prefs: &self.prefs,
+                    autostart: Some(false),
+                };
+                let act = self
+                    .dash
+                    .title_buttons(ui, &pal, &f, bar, full.width() - 138.0);
+                let body = Rect::from_min_max(pos2(full.left(), bar.bottom()), full.max);
+                let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body));
+                self.dash.show(&mut body_ui, &pal, f);
+                if act.toggle_streamer {
+                    self.prefs.streamer = !self.prefs.streamer;
+                    ui.ctx().request_discard("streamer mode");
+                }
+                asked.toggle_streamer |= act.toggle_streamer;
+            });
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &out.shapes {
+                collect(&clipped.shape, &mut texts);
+            }
+            if let Some(update) = &out.platform_output.accesskit_update {
+                for (_, node) in &update.nodes {
+                    let said = [node.label(), node.value(), node.description()];
+                    texts.extend(said.into_iter().flatten().map(str::to_string));
+                }
+            }
+            (asked, texts)
+        }
+
+        fn click(&mut self, at: Pos2) -> (Actions, Vec<String>) {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let mut texts = self.frame(vec![egui::Event::PointerMoved(at)]).1;
+            texts.extend(self.frame(vec![button(true)]).1);
+            let (act, more) = self.frame(vec![button(false)]);
+            texts.extend(more);
+            texts.extend(self.frame(vec![]).1);
+            (act, texts)
+        }
+
+        fn menu_button(&self) -> Pos2 {
+            let at = self.dash.buttons_at.expect("laid out");
+            pos2(at.x - BTN_R, at.y - BTN_GAP - BTN_R)
+        }
+
+        /// The middle of the menu's row `i`.
+        fn menu_row(&self, i: u8) -> Pos2 {
+            let c = self.menu_button();
+            pos2(
+                c.x + BTN_R - 190.0,
+                c.y + BTN_R + 29.0 + 34.0 * f32::from(i),
+            )
+        }
+
+        /// Everything shown: the cards, every tooltip on them, the menu with its provider list
+        /// unfolded, and Settings.
+        fn everything(&mut self) -> Vec<String> {
+            let mut texts = Vec::new();
+            for _ in 0..8 {
+                texts.extend(self.frame(vec![]).1);
+            }
+            let cards: Vec<Rect> = self.dash.last.values().map(|(_, r, _)| *r).collect();
+            assert!(!cards.is_empty(), "the cards are laid out");
+            for r in cards {
+                let mut y = r.top() + 2.0;
+                while y < r.bottom() {
+                    for x in [r.left() + 40.0, r.center().x, r.right() - 38.0] {
+                        let at = pos2(x, y);
+                        texts.extend(self.frame(vec![egui::Event::PointerMoved(at)]).1);
+                        texts.extend(self.frame(vec![]).1);
+                    }
+                    y += self.sweep;
+                }
+            }
+            texts.extend(self.click(self.menu_button()).1);
+            texts.extend(self.click(self.menu_row(0)).1);
+            for _ in 0..2 {
+                texts.extend(self.frame(vec![]).1);
+            }
+            assert!(self.dash.providers_open);
+            texts.extend(self.click(self.menu_button()).1);
+            texts.extend(self.click(self.menu_button()).1);
+            texts.extend(self.click(self.menu_row(1)).1);
+            assert!(self.dash.settings_open);
+            // An area is measured unseen the first time it shows.
+            for _ in 0..2 {
+                texts.extend(self.frame(vec![]).1);
+            }
+            texts
+        }
+    }
+
+    /// Everything a window showing `raw` in streamer mode draws or announces.
+    pub(crate) fn drawn(raw: Vec<Account>, lang: Lang, sweep: f32) -> Vec<String> {
+        let mut w = Screen::with(raw, lang, true);
+        w.sweep = sweep;
+        w.everything()
+    }
+
+    fn collect(shape: &Shape, out: &mut Vec<String>) {
+        match shape {
+            Shape::Text(t) => out.push(t.galley.text().to_string()),
+            Shape::Vec(all) => all.iter().for_each(|s| collect(s, out)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn nothing_the_window_draws_names_an_account_in_streamer_mode() {
+        for lang in [Lang::Pt, Lang::En] {
+            for dark in [false, true] {
+                let mut w = Screen::new(lang, true);
+                w.dark = dark;
+                let texts = w.everything();
+                assert_eq!(leaks(&texts), Vec::<String>::new(), "{lang:?}");
+                let label = lang.t("Conta", "Account").to_uppercase();
+                for n in 1..=4 {
+                    let shown = format!("{label} {n}");
+                    assert!(texts.contains(&shown), "{shown} is drawn ({lang:?})");
+                }
+                // The switch is in Settings, named in the app's language.
+                let name = lang.t("MODO STREAMER", "STREAMER MODE");
+                assert!(texts.iter().any(|t| t == name), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn without_streamer_mode_the_same_window_shows_the_accounts() {
+        // The check above would pass on a window that drew nothing: this one finds the names.
+        let texts = Screen::new(Lang::En, false).everything();
+        let found = leaks(&texts).join("\n").to_lowercase();
+        for name in [
+            "unit-a", "unit-b", "unit-d", "unit-e", "unit-f", "unit-g", "unit-h",
+        ] {
+            assert!(found.contains(name), "{name} not found");
+        }
+    }
+
+    #[test]
+    fn switching_on_hides_every_name_from_the_frame_of_the_click() {
+        let mut w = Screen::new(Lang::Pt, false);
+        for _ in 0..8 {
+            w.frame(vec![]);
+        }
+        w.click(w.menu_button());
+        w.click(w.menu_row(1));
+        assert!(w.dash.settings_open);
+        let at = setting(4);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        w.frame(vec![egui::Event::PointerMoved(at)]);
+        let (_, before) = w.frame(vec![button(true)]);
+        assert!(!leaks(&before).is_empty(), "names show while it is off");
+        let (act, texts) = w.frame(vec![button(false)]);
+        assert!(act.toggle_streamer);
+        assert!(w.prefs.streamer);
+        assert_eq!(leaks(&texts), Vec::<String>::new());
+        for _ in 0..4 {
+            assert_eq!(leaks(&w.frame(vec![]).1), Vec::<String>::new());
+        }
+        // Back off: the real names return.
+        let (act, _) = w.click(at);
+        assert!(act.toggle_streamer && !w.prefs.streamer);
+        assert!(!leaks(&w.frame(vec![]).1).is_empty());
+    }
+
+    #[test]
+    fn a_card_leaving_as_the_mode_turns_on_does_not_show_its_old_name() {
+        let mut w = Screen::new(Lang::En, false);
+        for _ in 0..8 {
+            w.frame(vec![]);
+        }
+        // The second Codex account goes away and its card starts to fade out where it was.
+        w.step = 0.05;
+        w.raw.retain(|a| a.key != "codex-2");
+        let (_, texts) = w.frame(vec![]);
+        assert_eq!(w.dash.leaving.len(), 1, "the card fades out");
+        assert!(texts.iter().any(|t| t.contains("unit-f")));
+        // The mode turns on halfway: the card goes at once instead of fading under its name.
+        w.prefs.streamer = true;
+        let (_, texts) = w.frame(vec![]);
+        assert!(w.dash.leaving.is_empty());
+        assert_eq!(leaks(&texts), Vec::<String>::new());
+        // A card that leaves once the mode is on fades out under its new name.
+        w.step = 0.5;
+        w.frame(vec![]);
+        w.step = 0.05;
+        w.raw.retain(|a| a.key != "agy");
+        let (_, texts) = w.frame(vec![]);
+        assert_eq!(w.dash.leaving.len(), 1, "the card fades out");
+        assert_eq!(leaks(&texts), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_menu_is_gone_when_settings_switches_the_mode_on_at_once() {
+        let mut w = Screen::new(Lang::En, false);
+        for _ in 0..8 {
+            w.frame(vec![]);
+        }
+        // Settings shown once and closed (an area is measured unseen the first time).
+        w.click(w.menu_button());
+        w.click(w.menu_row(1));
+        assert!(w.dash.settings_open);
+        w.frame(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]);
+        for _ in 0..2 {
+            w.frame(vec![]);
+        }
+        // The menu open with its account list unfolded, then Settings, then the switch, fast.
+        w.click(w.menu_button());
+        w.click(w.menu_row(0));
+        for _ in 0..2 {
+            w.frame(vec![]);
+        }
+        assert!(w.dash.providers_open);
+        w.step = 0.02;
+        let rows = switches(&w.raw, &w.prefs, Utc::now()).len() as u8;
+        w.click(w.menu_row(1 + rows));
+        assert!(w.dash.settings_open);
+        let at = setting(4);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        w.frame(vec![egui::Event::PointerMoved(at)]);
+        w.frame(vec![button(true)]);
+        let (act, texts) = w.frame(vec![button(false)]);
+        assert!(act.toggle_streamer && w.prefs.streamer);
+        assert_eq!(leaks(&texts), Vec::<String>::new());
+    }
+
+    /// An Antigravity account named `name` whose reading, through the real parser, has the
+    /// Gemini group and a second group labelled `label`.
+    fn agy(name: Option<&str>, label: &str) -> Account {
+        let v = json!({"command": {"data": {"groups": [
+            {"name": "Gemini Models", "buckets": [
+                {"window": "5h", "remaining_fraction": 0.5},
+                {"window": "weekly", "remaining_fraction": 0.7},
+            ]},
+            {"name": label, "buckets": [{"window": "weekly", "remaining_fraction": 0.4}]},
+        ]}}});
+        let groups = crate::providers::antigravity::parse(&v);
+        assert_eq!(groups.len(), 2);
+        Account {
+            reading: Reading::Ok(groups),
+            ..ok("agy", Provider::Antigravity, name)
+        }
+    }
+
+    /// The Antigravity card of an account named `name` with a second group labelled `label`,
+    /// drawn in English in streamer mode, shows no part of the label, and the two groups are
+    /// still told apart.
+    fn outside_group_label(name: Option<&str>, label: &str, parts: &[&str]) {
+        let texts = drawn(vec![agy(name, label)], Lang::En, 6.0);
+        assert_eq!(found(&texts, parts), Vec::<String>::new(), "{label}");
+        assert!(texts.contains(&"GEMINI".to_string()), "{label}");
+        assert!(texts.contains(&"GROUP 1".to_string()), "{label}");
+    }
+
+    #[test]
+    fn a_drive_path_with_spaces_as_a_group_label_is_not_drawn() {
+        outside_group_label(
+            None,
+            r"C:\Users\Unit Hidden Blue\.test",
+            &["hidden", "blue", ".test"],
+        );
+    }
+
+    #[test]
+    fn a_home_folder_with_spaces_as_a_group_label_is_not_drawn() {
+        outside_group_label(None, "~/.test-Unit Canary", &["canary", ".test"]);
+    }
+
+    #[test]
+    fn a_drive_path_beside_a_one_letter_account_is_not_drawn() {
+        outside_group_label(Some("c"), r"C:\Users\Canary\.test", &["canary", ".test"]);
+    }
+
+    #[test]
+    fn an_address_at_a_bracketed_ip_as_a_group_label_is_not_drawn() {
+        outside_group_label(None, "blue@[192.0.2.1]", &["blue"]);
+    }
+
+    #[test]
+    fn an_account_named_like_a_caption_leaves_the_captions_alone() {
+        for (lang, weekly, hours) in [
+            (Lang::En, "Weekly", "5 hours"),
+            (Lang::Pt, "Semanal", "5 horas"),
+        ] {
+            let raw = vec![
+                agy(Some("semanal"), "Gemini 4 Argon"),
+                ok("c1", Provider::Claude, Some("Semanal")),
+                ok("c2", Provider::Claude, Some("5 horas")),
+                ok("c3", Provider::Claude, Some("Gemini")),
+                ok("codex", Provider::Codex, Some("weekly")),
+            ];
+            let texts = drawn(raw, lang, 12.0);
+            let count = |s: &str| texts.iter().filter(|t| *t == s).count();
+            // Every card draws its own captions, frame after frame.
+            assert!(count(weekly) >= 4 && count(hours) >= 3, "{lang:?}");
+            for group in ["GEMINI", "GEMINI 4 ARGON"] {
+                assert!(count(group) > 0, "{group}");
+            }
+            // The account names themselves are numbered.
+            let label = lang.t("CONTA", "ACCOUNT");
+            assert!(count(&format!("{label} 3")) > 0, "{lang:?}");
+        }
+    }
+
+    /// Every outside text field of `a` set to one shape of the invented identifier each.
+    fn fill(a: &mut Account, pick: &mut impl FnMut() -> &'static str) {
+        a.account = Some(pick().to_string());
+        a.title = Some(pick().to_string());
+        a.error = Some(pick().to_string());
+        a.note = Some(pick().to_string());
+        if let Reading::Ok(groups) = &mut a.reading {
+            for g in groups.iter_mut() {
+                g.name = pick().to_string();
+                g.note = Some(pick().to_string());
+                g.tip = Some(pick().to_string());
+                for w in &mut g.windows {
+                    w.label = pick().to_string();
+                }
+            }
+        }
+    }
+
+    /// What a stored reading gives back: its groups and its account.
+    pub(crate) type Restore<'a> =
+        dyn Fn(&[Group], Option<&str>) -> (Vec<Group>, Option<String>) + 'a;
+
+    /// For each round, every provider with one account whose every outside field holds a shape
+    /// of the identifier (each field meets every shape over the rounds), and one that cannot be
+    /// read for a reason that is one more shape. `restore` stands for the stored reading.
+    pub(crate) fn rounds(restore: &Restore<'_>) -> Vec<Vec<Account>> {
+        let providers = [
+            Provider::Antigravity,
+            Provider::Claude,
+            Provider::Codex,
+            Provider::Cursor,
+            Provider::OpenCode,
+        ];
+        (0..SHAPES.len())
+            .map(|round| {
+                let mut next = round;
+                let mut pick = || {
+                    next += 1;
+                    SHAPES[next % SHAPES.len()]
+                };
+                let mut out = Vec::new();
+                for (i, p) in providers.into_iter().enumerate() {
+                    let mut a = ok(&format!("k{i}"), p, None);
+                    a.reading = Reading::Ok(vec![
+                        Group {
+                            name: String::new(),
+                            windows: windows(Utc::now()),
+                            note: None,
+                            tip: None,
+                        },
+                        Group {
+                            name: String::new(),
+                            windows: windows(Utc::now()),
+                            note: None,
+                            tip: None,
+                        },
+                    ]);
+                    fill(&mut a, &mut pick);
+                    a.fetched_at = Some(Utc::now() - chrono::Duration::minutes(200));
+                    if let Reading::Ok(groups) = &a.reading {
+                        let (groups, who) = restore(groups, a.account.as_deref());
+                        a.reading = Reading::Ok(groups);
+                        a.account = who;
+                    }
+                    let down = Account {
+                        key: format!("d{i}"),
+                        account: Some(pick().to_string()),
+                        reading: Reading::Unavailable(pick().to_string()),
+                        ..ok("", p, None)
+                    };
+                    out.extend([a, down]);
+                }
+                out
+            })
+            .collect()
+    }
+
+    #[test]
+    fn no_part_of_an_identifier_in_any_shape_or_field_is_drawn() {
+        let fresh = |g: &[Group], who: Option<&str>| (g.to_vec(), who.map(str::to_string));
+        for raw in rounds(&fresh) {
+            for lang in [Lang::Pt, Lang::En] {
+                let texts = drawn(raw.clone(), lang, 11.0);
+                assert_eq!(leaks(&texts), Vec::<String>::new(), "{lang:?}");
+            }
+        }
     }
 }

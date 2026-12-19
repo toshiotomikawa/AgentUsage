@@ -268,4 +268,20 @@ mod tests {
         // The id itself is not in the file.
         assert!(!v.to_string().contains("acct-a"));
     }
+
+    #[test]
+    fn a_stored_reading_shows_no_identifier_in_streamer_mode() {
+        use crate::ui::streamer_tests::{drawn, found, rounds};
+        let now = Utc::now();
+        let restore = |g: &[Group], who: Option<&str>| {
+            let (groups, _, who) = decode(&encode(g, who, None, now), now, None).unwrap();
+            (groups, who)
+        };
+        for raw in rounds(&restore) {
+            for lang in [crate::i18n::Lang::Pt, crate::i18n::Lang::En] {
+                let texts = drawn(raw.clone(), lang, 11.0);
+                assert_eq!(found(&texts, &[]), Vec::<String>::new(), "{lang:?}");
+            }
+        }
+    }
 }
